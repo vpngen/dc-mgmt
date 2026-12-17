@@ -1,3 +1,12 @@
+// turnon-pro - the realm's relay of the ministry's PRO decision to the
+// brigade's node (mirror of turnon-vip). The dispatcher (ssh_command.sh) maps
+// "proon ..." to "turnon-pro ... -on" and "prooff ..." to "turnon-pro ... -off";
+// this tool finds the brigade's control node in vgrealm and runs
+// "proon|prooff -id <base32> [-state <s>] [-until <t>]" there over SSH, where
+// keydesk's turnon_pro.sh takes the same options.
+//
+//	turnon-pro (-id <base32> | -uuid <uuid>) -on  [-state trial|paid]           [-until <RFC 3339|YYYY-MM-DD>]
+//	turnon-pro (-id <base32> | -uuid <uuid>) -off [-state expired|cancelled|none]
 package main
 
 import (
@@ -12,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -34,7 +44,12 @@ const (
 	defaultDatabaseURL = "postgresql:///vgrealm"
 )
 
-var errInlalidArgs = errors.New("invalid args")
+var (
+	errInvalidArgs   = errors.New("invalid args")
+	ErrOnlyOneAction = errors.New("only one action: on or off")
+	ErrBadState      = errors.New("state does not match the action")
+	ErrBadUntil      = errors.New("until: want RFC 3339 or YYYY-MM-DD")
+)
 
 var LogTag = setLogTag()
 
@@ -49,8 +64,17 @@ func setLogTag() string {
 	return filepath.Base(executable)
 }
 
+// request is what goes to the node.
+type request struct {
+	brigadeID string // base32, as nodes name brigades
+	id        string // uuid, as the realm database names them
+	on        bool
+	state     string
+	until     string
+}
+
 func main() {
-	brigadeID, id, vipon, err := parseArgs()
+	req, err := parseArgs(os.Args[1:])
 	if err != nil {
 		log.Fatalf("%s: Can't parse args: %s\n", LogTag, err)
 	}
@@ -70,15 +94,13 @@ func main() {
 		log.Fatalf("%s: Can't create db pool: %s\n", LogTag, err)
 	}
 
-	// attention! id - uuid-style string.
-	controlIP, err := checkBrigade(db, id)
+	controlIP, err := checkBrigade(db, req.id)
 	if err != nil {
 		log.Fatalf("%s: Can't check brigade: %s\n", LogTag, err)
 	}
 
-	// attention! brigadeID - base32-style.
-	if err := viparize(sshconf, brigadeID, controlIP, vipon); err != nil {
-		log.Fatalf("%s: Can't viparize: %s\n", LogTag, err)
+	if err := proize(sshconf, controlIP, req.nodeCommand()); err != nil {
+		log.Fatalf("%s: Can't switch PRO: %s\n", LogTag, err)
 	}
 }
 
@@ -119,12 +141,28 @@ func checkBrigade(db *pgxpool.Pool, brigadeID string) (netip.Addr, error) {
 	return controlIP, nil
 }
 
-func viparize(sshconf *ssh.ClientConfig, brigadeID string, control_ip netip.Addr, vipon bool) error {
-	cmd := fmt.Sprintf("prooff -id %s", brigadeID)
-	if vipon {
-		cmd = fmt.Sprintf("proon -id %s", brigadeID)
+// nodeCommand - the dispatcher line run on the node; every part was
+// validated by parseArgs (the line is a shell command on the other side).
+func (r request) nodeCommand() string {
+	verb := "prooff"
+	if r.on {
+		verb = "proon"
 	}
 
+	cmd := fmt.Sprintf("%s -id %s", verb, r.brigadeID)
+
+	if r.state != "" {
+		cmd += " -state " + r.state
+	}
+
+	if r.until != "" {
+		cmd += " -until " + r.until
+	}
+
+	return cmd
+}
+
+func proize(sshconf *ssh.ClientConfig, control_ip netip.Addr, cmd string) error {
 	fmt.Fprintf(os.Stderr, "%s: %s#%s:22 -> %s\n", LogTag, sshkeyRemoteUsername, control_ip, cmd)
 
 	client, err := ssh.Dial("tcp", fmt.Sprintf("%s:22", control_ip), sshconf)
@@ -177,46 +215,103 @@ func createDBPool(dburl string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-var ErrOnlyOneAction = errors.New("only one action: on or off")
+func parseArgs(args []string) (request, error) {
+	fs := flag.NewFlagSet("turnon-pro", flag.ContinueOnError)
+	brigadeID := fs.String("id", "", "brigadier_id in base32 form")
+	brigadeUUID := fs.String("uuid", "", "brigadier_id in uuid form")
+	actionOn := fs.Bool("on", false, "set pro brigade (state trial or paid)")
+	actionOff := fs.Bool("off", false, "unset pro brigade (state expired, cancelled or none)")
+	state := fs.String("state", "", "PRO state decided by the ministry: trial | paid | expired | cancelled | none")
+	until := fs.String("until", "", "end of the trial or paid period, RFC 3339 or YYYY-MM-DD (UTC)")
 
-func parseArgs() (string, string, bool, error) {
-	brigadeID := flag.String("id", "", "brigadier_id in base32 form")
-	brigadeUUID := flag.String("uuid", "", "brigadier_id in uuid form")
-	actionOn := flag.Bool("on", false, "set pro brigade")
-	actionOff := flag.Bool("off", false, "unset pro brigade")
-
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return request{}, err
+	}
 
 	if (*actionOn && *actionOff) || (!*actionOn && !*actionOff) {
-		return "", "", false, ErrOnlyOneAction
+		return request{}, ErrOnlyOneAction
 	}
+
+	req := request{on: *actionOn}
 
 	switch {
 	case *brigadeID != "" && *brigadeUUID == "":
 		// brigadeID must be base32 decodable.
 		buf, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(*brigadeID)
 		if err != nil {
-			return "", "", false, fmt.Errorf("id base32: %s: %w", *brigadeID, err)
+			return request{}, fmt.Errorf("id base32: %s: %w", *brigadeID, err)
 		}
 
 		id, err := uuid.FromBytes(buf)
 		if err != nil {
-			return "", "", false, fmt.Errorf("id uuid: %s: %w", *brigadeID, err)
+			return request{}, fmt.Errorf("id uuid: %s: %w", *brigadeID, err)
 		}
 
-		return *brigadeID, id.String(), *actionOn, nil
+		req.brigadeID, req.id = *brigadeID, id.String()
 	case *brigadeUUID != "" && *brigadeID == "":
 		id, err := uuid.Parse(*brigadeUUID)
 		if err != nil {
-			return "", "", false, fmt.Errorf("id uuid: %s: %w", *brigadeID, err)
+			return request{}, fmt.Errorf("id uuid: %s: %w", *brigadeUUID, err)
 		}
 
-		bid := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(id[:])
-
-		return bid, id.String(), *actionOn, nil
+		req.brigadeID, req.id = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(id[:]), id.String()
 	default:
-		return "", "", false, fmt.Errorf("both ids: %w", errInlalidArgs)
+		return request{}, fmt.Errorf("one of -id or -uuid: %w", errInvalidArgs)
 	}
+
+	var err error
+
+	req.state, err = checkState(req.on, *state)
+	if err != nil {
+		return request{}, err
+	}
+
+	req.until, err = checkUntil(req.on, *until)
+	if err != nil {
+		return request{}, err
+	}
+
+	return req, nil
+}
+
+// checkState - -on takes trial or paid, -off takes expired, cancelled or none;
+// empty is passed as empty (the node applies its default).
+func checkState(on bool, state string) (string, error) {
+	state = strings.ToLower(strings.TrimSpace(state))
+
+	switch {
+	case state == "":
+		return "", nil
+	case on && (state == "trial" || state == "paid"):
+		return state, nil
+	case !on && (state == "expired" || state == "cancelled" || state == "none"):
+		return state, nil
+	default:
+		return "", fmt.Errorf("%w: %q with -on=%v", ErrBadState, state, on)
+	}
+}
+
+// checkUntil - the period end is only meaningful with -on; it is forwarded
+// in the normalized RFC 3339 form (UTC).
+func checkUntil(on bool, until string) (string, error) {
+	until = strings.TrimSpace(until)
+	if until == "" {
+		return "", nil
+	}
+
+	if !on {
+		return "", fmt.Errorf("%w: -until makes no sense with -off", ErrBadUntil)
+	}
+
+	if t, err := time.Parse(time.RFC3339, until); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+
+	if t, err := time.Parse("2006-01-02", until); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+
+	return "", fmt.Errorf("%w: %q", ErrBadUntil, until)
 }
 
 func readConfigs() (string, string, error) {
