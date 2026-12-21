@@ -86,6 +86,8 @@ elif [ "${cmd}" = "proon" ]; then
         "${basedir}/turnon-pro" "$@" "-on"
 elif [ "${cmd}" = "prooff" ]; then
         "${basedir}/turnon-pro" "$@" "-off"
+elif [ "${cmd}" = "prorequests" ]; then
+        "${basedir}/pro-requests" "$@"
 else
     echo "Unknown command: ${cmd}"
     printdef
