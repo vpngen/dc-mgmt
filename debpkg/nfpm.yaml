@@ -351,6 +351,30 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: dc-mgmt/cmd/migracia/pro-batch-move.sh
+  dst: /opt/vg-dc-admin/pro-batch-move.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/pro-outside-scan.sh
+  dst: /opt/vg-dc-admin/pro-outside-scan.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/migracia/pro-rotate.timer
+  dst: /etc/systemd/system/pro-rotate.timer
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/migracia/pro-rotate.service
+  dst: /etc/systemd/system/pro-rotate.service
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
 - src: dc-mgmt/cmd/vpn-works-keydesks-sync.sh
   dst: /opt/vg-dc-vpnapi/vpn-works-keydesks-sync.sh
   file_info:

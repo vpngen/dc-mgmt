@@ -40,7 +40,15 @@ const (
 	KeySlotsAllActive
 	KeySlotsFreeTotal
 	KeySlotsFreeActive
+	// KeySlotsFreeActivePro - free slots on active pairs inside
+	// PRO_INTERNAL_NETWORKS: what "addbrigade -pro" can land on. The ministry
+	// (procreate) reads it before creating a new PRO brigade.
+	KeySlotsFreeActivePro
 )
+
+const jsonActiveFreeSlotsPro = `{
+		"active_free_slots_pro":%d
+	}`
 
 var ErrNoListener = errors.New("no listener")
 
@@ -65,7 +73,7 @@ func main() {
 		log.Fatalf("%s: Can't parse args: %s\n", LogTag, err)
 	}
 
-	dbURL, dcName, dcID, err := readConfigs()
+	dbURL, dcName, dcID, proNets, err := readConfigs()
 	if err != nil {
 		log.Fatalf("%s: Can't read configs: %s\n", LogTag, err)
 	}
@@ -102,6 +110,17 @@ func main() {
 			output, err = getFormattedFreeSlotsNumber(num, true, jsonFormat)
 			if err != nil {
 				log.Fatalf("%s: Can't format nums: %s\n", LogTag, err)
+			}
+		case KeySlotsFreeActivePro:
+			num, err = getFreeSlotsNumberPro(db, proNets)
+			if err != nil {
+				log.Fatalf("%s: Can't get free PRO slots number: %s\n", LogTag, err)
+			}
+
+			if jsonFormat {
+				output = fmt.Appendf([]byte{}, jsonActiveFreeSlotsPro, num)
+			} else {
+				output = fmt.Appendf([]byte{}, "%d", num)
 			}
 		case KeySlotsAllTotal:
 			num, err = getAllSlotsNumber(db, false)
@@ -222,6 +241,31 @@ func getFreeSlotsNumber(db *pgxpool.Pool, active bool) (int32, error) {
 		sql,
 	).Scan(&num); err != nil {
 		return 0, fmt.Errorf("slots query: %w", err)
+	}
+
+	return num, nil
+}
+
+// getFreeSlotsNumberPro - free slots on ACTIVE pairs whose control address
+// is inside one of the PRO networks; 0 when no PRO network is configured.
+func getFreeSlotsNumberPro(db *pgxpool.Pool, nets []netip.Prefix) (int32, error) {
+	if len(nets) == 0 {
+		return 0, nil
+	}
+
+	var num int32
+
+	ctx := context.Background()
+
+	const sql = `
+	SELECT COALESCE(SUM(ap.free_slots_count), 0)
+	FROM brigades.active_pairs ap
+	JOIN pairs.pairs p ON p.pair_id = ap.pair_id
+	WHERE p.control_ip <<= ANY($1::cidr[])
+	`
+
+	if err := db.QueryRow(ctx, sql, nets).Scan(&num); err != nil {
+		return 0, fmt.Errorf("pro slots query: %w", err)
 	}
 
 	return num, nil
@@ -430,6 +474,7 @@ func parseArgs() (bool, bool, int, net.Listener, error) {
 	slotsAllActive := flag.Bool("aa", false, "all active slots")
 	slotsFreeTotal := flag.Bool("ft", false, "free slots")
 	slotsFreeActive := flag.Bool("fa", false, "free active slots")
+	slotsFreePro := flag.Bool("fp", false, "free active slots on the PRO pairs (PRO_INTERNAL_NETWORKS)")
 	jsonFormat := flag.Bool("j", false, "json output")
 	listenAddr := flag.String("l", "", "Listen addr:port (http and https separate with commas)")
 
@@ -468,10 +513,14 @@ func parseArgs() (bool, bool, int, net.Listener, error) {
 		return *chunked, *jsonFormat, KeySlotsFreeActive, nil, nil
 	}
 
+	if *slotsFreePro {
+		return *chunked, *jsonFormat, KeySlotsFreeActivePro, nil, nil
+	}
+
 	return *chunked, *jsonFormat, KeySlotsAllTotal, nil, nil
 }
 
-func readConfigs() (string, string, string, error) {
+func readConfigs() (string, string, string, []netip.Prefix, error) {
 	dbURL := os.Getenv("DB_URL")
 	if dbURL == "" {
 		dbURL = defaultDatabaseURL
@@ -496,11 +545,29 @@ func readConfigs() (string, string, string, error) {
 
 		prefix, err := netip.ParsePrefix(n)
 		if err != nil {
-			return "", "", "", fmt.Errorf("vip internal net parse: %s: %w", n, err)
+			return "", "", "", nil, fmt.Errorf("vip internal net parse: %s: %w", n, err)
 		}
 
 		vipPrefixes = append(vipPrefixes, prefix)
 	}
 
-	return dbURL, dcName, dcID, nil
+	_ = vipPrefixes // kept for the day the VIP count is wanted separately
+
+	proPrefixes := make([]netip.Prefix, 0)
+
+	for n := range strings.SplitSeq(os.Getenv("PRO_INTERNAL_NETWORKS"), ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+
+		prefix, err := netip.ParsePrefix(n)
+		if err != nil {
+			return "", "", "", nil, fmt.Errorf("pro internal net parse: %s: %w", n, err)
+		}
+
+		proPrefixes = append(proPrefixes, prefix)
+	}
+
+	return dbURL, dcName, dcID, proPrefixes, nil
 }

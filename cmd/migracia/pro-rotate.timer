@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 10 minutes: one PRO brigade onto the PRO servers (pro-rotate.service)
+
+[Timer]
+OnCalendar=*:5/10
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

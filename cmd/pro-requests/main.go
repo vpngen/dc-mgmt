@@ -6,7 +6,7 @@
 // once per node (keydesk pro_requests.sh hands the spooled requests up and
 // moves them to taken/) and prints the merged document:
 //
-//	{"code":200,"status":"ok","requests":[{"brigade_id":"<base32>","kind":"basic|unlim","request_id":"...","created_at":"...","control_ip":"10.30.x.y"}],"errors":["..."]}
+//	{"code":200,"status":"ok","requests":[{"brigade_id":"<base32>","action":"issue|revoke","kind":"basic|unlim","good_id":"...","request_id":"...","created_at":"...","control_ip":"10.30.x.y"}],"errors":["..."]}
 //
 // A node or a brigade that fails is reported in errors and skipped; the
 // ministry retries on its next poll. Nothing is written anywhere on the realm.
@@ -65,6 +65,11 @@ type nodeRequest struct {
 	RequestID string `json:"request_id"`
 	CreatedAt string `json:"created_at"`
 	ControlIP string `json:"control_ip,omitempty"`
+	// Action "" / issue: a new key of Kind; revoke: switch the partner key
+	// GoodID off (the brigadier's own switch-off from the keydesk). Carried
+	// as the node sent them; the ministry decides.
+	Action string `json:"action,omitempty"`
+	GoodID string `json:"good_id,omitempty"`
 }
 
 type nodeAnswer struct {

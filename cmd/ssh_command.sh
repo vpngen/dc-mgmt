@@ -47,6 +47,7 @@ if [ "addbrigade" = "${cmd}" ]; then
         PROTO0_CONFIGS="${PROTO0_CONFIGS}" \
         VIP_INTERNAL_NETWORKS="${VIP_INTERNAL_NETWORKS}" \
         NOT_ENDPOINT_NETWORKS="${NOT_ENDPOINT_NETWORKS}" \
+        PRO_INTERNAL_NETWORKS="${PRO_INTERNAL_NETWORKS}" \
         "${basedir}"/addbrigade "$@"
 elif [ "delbrigade" = "${cmd}" ]; then
         DC_ID="${DC_ID}" \
@@ -78,6 +79,7 @@ elif [ "getwasted" = "${cmd}" ]; then
 elif [ "checkbrigade" = "${cmd}" ]; then
         "${basedir}"/checkbrigade "$@"
 elif [ "get_free_slots" = "${cmd}" ]; then
+        PRO_INTERNAL_NETWORKS="${PRO_INTERNAL_NETWORKS}" \
         "${basedir}"/get_free_slots "$@"
 elif [ "${cmd}" = "vipon" ]; then
         "${basedir}/turnon-vip" "$@" "-on"

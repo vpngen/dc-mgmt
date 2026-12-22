@@ -1,0 +1,12 @@
+[Unit]
+Description=Move ONE PRO brigade onto the PRO servers (pro-batch-move.sh -auto, cap per /24 per day)
+After=network-online.target
+# stop: touch /home/vgadmin/pro-batch.STOP (the script also creates it on any error)
+# never together with vip-rotate.service or vg-dc-migr-rotate.service: the script refuses while they run
+
+[Service]
+Type=oneshot
+User=vgadmin
+Group=vgadmin
+ExecStart=/bin/sh /opt/vg-dc-admin/pro-batch-move.sh -auto -y -max 1
+TimeoutStartSec=9min

@@ -102,6 +102,12 @@ func main() {
 	if err := proize(sshconf, controlIP, req.nodeCommand()); err != nil {
 		log.Fatalf("%s: Can't switch PRO: %s\n", LogTag, err)
 	}
+
+	// The node is switched; a failure here is reported so that ckpro relays
+	// again (the node side is idempotent) instead of the mark staying stale.
+	if err := recordPro(db, req); err != nil {
+		log.Fatalf("%s: node switched, but can't record the PRO mark in the realm database: %s\n", LogTag, err)
+	}
 }
 
 func checkBrigade(db *pgxpool.Pool, brigadeID string) (netip.Addr, error) {
@@ -139,6 +145,55 @@ func checkBrigade(db *pgxpool.Pool, brigadeID string) (netip.Addr, error) {
 	}
 
 	return controlIP, nil
+}
+
+// sqlRecordPro - the realm's own copy of the ministry's decision, read by
+// pro-outside-scan.sh / pro-batch-move.sh (patch 050-pro-brigades).
+const sqlRecordPro = `
+	INSERT INTO %s (brigade_id, state, until, updated_at)
+	VALUES ($1, $2, $3, now() AT TIME ZONE 'UTC')
+	ON CONFLICT (brigade_id) DO UPDATE SET
+		state = EXCLUDED.state,
+		until = EXCLUDED.until,
+		updated_at = EXCLUDED.updated_at
+`
+
+// recordPro upserts brigades.pro_brigades: on -> the state given (trial or
+// paid, default paid), off -> the state given (expired, cancelled or none,
+// default cancelled). The mover moves trial and paid brigades onto the PRO
+// servers; an ended brigade stays where it is (Yusup, 2026-12-22), the row
+// only tells the story. A repeated relay is harmless.
+func recordPro(db *pgxpool.Pool, req request) error {
+	state := req.state
+
+	switch {
+	case req.on && state == "":
+		state = "paid"
+	case !req.on && state == "":
+		state = "cancelled"
+	}
+
+	var until any
+
+	if req.until != "" {
+		t, err := time.Parse(time.RFC3339, req.until)
+		if err != nil {
+			return fmt.Errorf("until: %w", err)
+		}
+
+		until = t.UTC()
+	}
+
+	ctx := context.Background()
+
+	if _, err := db.Exec(ctx,
+		fmt.Sprintf(sqlRecordPro, (pgx.Identifier{defaultBrigadesSchema, "pro_brigades"}.Sanitize())),
+		req.id, state, until,
+	); err != nil {
+		return fmt.Errorf("upsert: %w", err)
+	}
+
+	return nil
 }
 
 // nodeCommand - the dispatcher line run on the node; every part was

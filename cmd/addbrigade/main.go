@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -78,7 +79,12 @@ type brigadeOpts struct {
 
 	person namesgenerator.Person
 	vip    bool
-	mock   bool
+	// PRO brigade: placed inside PRO_INTERNAL_NETWORKS only, "-pro" to the
+	// node with the initial state and period end (validated in parseArgs).
+	pro      bool
+	proState string
+	proUntil string
+	mock     bool
 }
 
 type dbEnv struct {
@@ -133,6 +139,9 @@ type envOpts struct {
 	// NOT_ENDPOINT_NETWORKS. Lets a range be active for migrations while
 	// closed to new brigades, which pairs.is_active alone cannot express.
 	notEnets []netip.Prefix
+	// Control networks of the PRO servers (PRO_INTERNAL_NETWORKS): a PRO
+	// brigade is created only there, every other brigade never there.
+	proInets []netip.Prefix
 	Zone     string
 }
 
@@ -143,10 +152,14 @@ var (
 	ErrEmptyPersonName      = errors.New("empty person name")
 	ErrEmptyPersonDesc      = errors.New("empty person desc")
 	ErrEmptyPersonURL       = errors.New("empty person url")
-	ErrInvalidPersonName    = errors.New("invalid person name")
-	ErrInvalidPersonDesc    = errors.New("invalid person desc")
-	ErrInvalidPersonURL     = errors.New("invalid person url")
-	ErrNoSSHKeyFile         = errors.New("no ssh key file")
+	ErrBadProState          = errors.New("bad pro state")
+	// ErrNoFreeSlot - no pair with a free slot matches the request (the PRO
+	// networks are full, or the fleet is): answered with code 507.
+	ErrNoFreeSlot        = errors.New("no free slot")
+	ErrInvalidPersonName = errors.New("invalid person name")
+	ErrInvalidPersonDesc = errors.New("invalid person desc")
+	ErrInvalidPersonURL  = errors.New("invalid person url")
+	ErrNoSSHKeyFile      = errors.New("no ssh key file")
 )
 
 // SubdomAPI config errors.
@@ -202,6 +215,21 @@ func main() {
 	// Applies to VIP creation too: a migration-only range is closed to every
 	// new brigade, and a VIP range is declared separately via VIP_INTERNAL_NETWORKS.
 	opts.notExternalNets = append(opts.notExternalNets, env.notEnets...)
+	// PRO placement is a requirement, not a preference (Yusup, 2026-12-22):
+	// a PRO brigade lands only inside PRO_INTERNAL_NETWORKS and stops when
+	// nothing is free there; ordinary and VIP creation never lands there.
+	switch {
+	case opts.pro && opts.vip:
+		fatal(w, jout, "%s: -pro and -vip exclude each other\n", LogTag)
+	case opts.pro && len(env.proInets) == 0:
+		fatal(w, jout, "%s: PRO_INTERNAL_NETWORKS is empty: a PRO brigade has nowhere to go\n", LogTag)
+	case opts.pro:
+		if len(opts.internalNets) == 0 {
+			opts.internalNets = append(opts.internalNets, env.proInets...)
+		}
+	default:
+		opts.notInternalNets = append(opts.notInternalNets, env.proInets...)
+	}
 
 	if len(opts.internalNets) > 0 {
 		fmt.Fprintf(os.Stderr, "%s: IN INTERNAL NETS: %v\n", LogTag, opts.internalNets)
@@ -249,6 +277,10 @@ func main() {
 
 	freeSlots, err := createBrigade(db, kdAddrSyncSSHconf, delegationSyncSSHconf, env, opts)
 	if err != nil {
+		if errors.Is(err, ErrNoFreeSlot) {
+			noSlots(w, jout, "%s: Can't create brigade: %s\n", LogTag, err)
+		}
+
 		fatal(w, jout, "%s: Can't create brigade: %s\n", LogTag, err)
 	}
 
@@ -319,6 +351,29 @@ const fatalString = `{
 	"status" : "error",
 	"message" : "%s"
 }`
+
+// noSlotsString - the answer when no pair with a free slot matches the
+// request: 507 lets the caller (ministry procreate) tell "no room" from a
+// failure without parsing the message.
+const noSlotsString = `{
+	"code" : 507,
+	"desc" : "Insufficient Storage",
+	"status" : "error",
+	"message" : "%s"
+}`
+
+func noSlots(w io.Writer, jout bool, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+
+	switch jout {
+	case true:
+		fmt.Fprintf(w, noSlotsString, msg)
+	default:
+		fmt.Fprint(w, msg)
+	}
+
+	log.Fatal(msg)
+}
 
 func fatal(w io.Writer, jout bool, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
@@ -406,7 +461,11 @@ func createBrigade(
 	).Scan(&pairID, &pairControlIP, &pairEndpointIPv4, &domainName)
 
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) || !opts.mock {
+		if errors.Is(err, pgx.ErrNoRows) && !opts.mock {
+			return 0, fmt.Errorf("pair query: %w", ErrNoFreeSlot)
+		}
+
+		if !errors.Is(err, pgx.ErrNoRows) {
 			return 0, fmt.Errorf("pair query: %w", err)
 		}
 
@@ -752,6 +811,18 @@ WHERE
 		cmd += " -vip"
 	}
 
+	if opts.pro {
+		cmd += " -pro"
+
+		if opts.proState != "" {
+			cmd += " -pro-state " + opts.proState
+		}
+
+		if opts.proUntil != "" {
+			cmd += " -pro-until " + opts.proUntil
+		}
+	}
+
 	if vpnCfgs != nil {
 		if vpnCfgs.wg != "" {
 			cmd += fmt.Sprintf(" -wg %s", vpnCfgs.wg)
@@ -914,12 +985,37 @@ func parseArgs() (bool, bool, *brigadeOpts, error) {
 	notIntNets := flag.String("notinets", "", "not internal networks :: cidr,cidr,...")
 	jout := flag.Bool("j", false, "json output")
 	vip := flag.Bool("vip", false, "VIP brigade")
+	pro := flag.Bool("pro", false, "PRO brigade: placed inside PRO_INTERNAL_NETWORKS only")
+	proState := flag.String("pro-state", "", "PRO state the node starts with: trial | paid (default: the node's own, paid)")
+	proUntil := flag.String("pro-until", "", "end of the PRO period for the node, RFC 3339 (UTC)")
 	mock := flag.Bool("mock", false, "mock brigade creation: seed missing DB prerequisites, skip external sync")
 
 	flag.Parse()
 
 	opts := &brigadeOpts{
 		vip: *vip,
+		pro: *pro,
+	}
+
+	switch st := strings.ToLower(strings.TrimSpace(*proState)); st {
+	case "":
+	case "trial", "paid":
+		opts.proState = st
+	default:
+		return false, false, nil, fmt.Errorf("pro-state %q: %w", *proState, ErrBadProState)
+	}
+
+	if u := strings.TrimSpace(*proUntil); u != "" {
+		t, err := time.Parse(time.RFC3339, u)
+		if err != nil {
+			return false, false, nil, fmt.Errorf("pro-until: %w", err)
+		}
+
+		opts.proUntil = t.UTC().Format(time.RFC3339)
+	}
+
+	if (opts.proState != "" || opts.proUntil != "") && !opts.pro {
+		return false, false, nil, fmt.Errorf("pro-state and pro-until need -pro: %w", ErrBadProState)
 	}
 
 	// brigadeID must be base32 decodable.
@@ -1170,6 +1266,20 @@ func readConfigs(mock bool) (string, *envOpts, error) {
 		}
 
 		env.notEnets = append(env.notEnets, prefix)
+	}
+
+	for n := range strings.SplitSeq(os.Getenv("PRO_INTERNAL_NETWORKS"), ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+
+		prefix, err := netip.ParsePrefix(n)
+		if err != nil {
+			return "", nil, fmt.Errorf("pro internal net parse: %s: %w", n, err)
+		}
+
+		env.proInets = append(env.proInets, prefix)
 	}
 
 	return sshKeyFilename, env, nil
