@@ -34,9 +34,16 @@ DRY_RUN=${DRY_RUN:-""}
 
 # Our own liveness probe. blocked_ru with a dead port 80 is not a blocking
 # problem -- the endpoint is down -- and must not enter a migration batch.
-PROBE=${PROBE:-"1"}
+# Off by default since 23.11: it is the only thing here that sends packets from
+# the head node to the internet, and it caused a Hetzner netscan abuse. Nothing
+# in the migration tooling reads nc80_ok, only the reports do.
+PROBE=${PROBE:-"0"}
 NC_TIMEOUT=${NC_TIMEOUT:-"3"}
 NC_PARALLEL=${NC_PARALLEL:-"50"}
+# Thousands of SYNs to one port across whole /24s that do not answer is exactly what the
+# hoster's netscan detector reports (23.11: 2,809 dead Hostkey mains -> abuse on the head
+# node). Above this many targets the probe is skipped, not trimmed: nc80_ok stays empty.
+MAX_PROBE_TARGETS=${MAX_PROBE_TARGETS:-"10"}
 
 # The monitor's snapshot has its own age, separate from our feed's. Acting on a
 # stale one means acting on a fleet that has since been migrated.
@@ -198,15 +205,21 @@ fi
 
 # Probe only what a decision depends on: a main that looks blocked. Everything
 # recorded 'ok' was reached by the monitor, so its listener is alive by definition.
+# A deactivated pair is one we already gave up on (a dead server), nothing to learn there.
 psql -d "${DBNAME}" -qtA -v stats_schema="${STATS_SCHEMA}" <<'EOSQL' > "${WORKDIR}/targets.txt"
 SELECT host(r.endpoint_ipv4)
 FROM :"stats_schema".endpoint_reachability r
 JOIN brigades.brigades b ON b.endpoint_ipv4 = r.endpoint_ipv4 AND b.main
+JOIN pairs.pairs p ON p.pair_id = b.pair_id AND p.is_active
 WHERE r.observed_on = (now() AT TIME ZONE 'UTC')::date
   AND r.verdict = 'blocked_ru';
 EOSQL
 
 targets="$(wc -l < "${WORKDIR}/targets.txt")"
+if [ "${targets}" -gt "${MAX_PROBE_TARGETS}" ]; then
+        echo "[!] ${targets} blocked mains on active pairs > MAX_PROBE_TARGETS=${MAX_PROBE_TARGETS}: not probing port 80 (would look like a scan)" >&2
+        exit 0
+fi
 echo "[i] probing port 80 on ${targets} blocked mains (${NC_PARALLEL} parallel)" >&2
 
 if [ "${targets}" -gt 0 ]; then

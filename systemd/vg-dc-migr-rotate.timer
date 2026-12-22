@@ -1,0 +1,20 @@
+[Unit]
+Description=Rotation every 2h: reclaim freed slots, then migrate blocked brigades by users
+# No Requires= on the service: in a timer that would start a full rotation
+# the moment the timer is enabled. Unit= below is what fires it on schedule.
+
+[Timer]
+Unit=vg-dc-migr-rotate.service
+# Every two hours. Each run reclaims first, then migrates up to
+# ROTATE_MAX_PER_RUN; at the floor it stops in seconds. If the previous run is
+# still going, the new one finds the flock held and exits 3 at once (the
+# service treats that as success). So throughput is governed by free slots,
+# not by the calendar: capacity is used within two hours of appearing.
+OnCalendar=*-*-* 00/2:30:00 UTC
+RandomizedDelaySec=5m
+# Deliberately not Persistent: a missed run must not fire a batch of
+# migrations at whatever hour the host happens to come back up.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

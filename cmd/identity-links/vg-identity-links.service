@@ -1,0 +1,17 @@
+# Persistent fdcc control links for virtual brigade identities (two brigades per IPv4).
+# Ordered before network-online.target, which wg-quick-ns@ waits for, so every slot
+# starts with its identity link already in place.
+[Unit]
+Description=fdcc control links for virtual brigade identities
+After=network.target systemd-networkd.service
+Before=network-online.target
+Wants=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vg-identity-links start
+ExecStop=/usr/local/sbin/vg-identity-links stop
+
+[Install]
+WantedBy=multi-user.target network-online.target

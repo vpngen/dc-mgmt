@@ -119,7 +119,11 @@ if [ -z "${RESERVATION_CONFIG_FILE}" ] || [ ! -s "${RESERVATION_CONFIG_FILE}" ] 
         echo "RESERVATION CREATE..."
         echo "/opt/vg-dc-snaps/create_reservation.sh create -nc -in \"${INFRANET}\" -en \"${TARGETNET}\" \"$COUNT\""
 
-        RESERVATION="$(/opt/vg-dc-snaps/create_reservation.sh create -nc -in "${INFRANET}" "$COUNT" 2>&1 | grep "Created reservation:" | cut -f 3 -d ' ')"
+        # -en was echoed above but never passed, so -target/-net never reached the
+        # reservation and a straddling pair could hand out an address outside the
+        # requested range (found 2026-09-29). TARGETNET defaults to 0.0.0.0/0, which
+        # is also create_reservation.sh's own default, so this is a no-op without it.
+        RESERVATION="$(/opt/vg-dc-snaps/create_reservation.sh create -nc -in "${INFRANET}" -en "${TARGETNET}" "$COUNT" 2>&1 | grep "Created reservation:" | cut -f 3 -d ' ')"
         if ! echo "${RESERVATION}" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
                 echo "Invalid UUID"
 

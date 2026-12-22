@@ -1,0 +1,57 @@
+# /etc/nftables.d/gen-relay.nft on vg-ru-2 (vm16204804, 171.22.136.137) -- second Generator entry.
+# Input closed except ssh (IPv4 AND IPv6: the node has a public 2a14:e080:0:dc::1), forwarding only for DNAT'ed flows,
+# masquerade on ens3 (the brigade / the demuxer see 171.22.136.137).
+# BASE for portmap-plan.sh (17.12, Kostya "load it to the max"): blocked brigades behind 171.22.136.138-.145 by port map:
+#   SS = each brigade's own port -> its address, same port (rules "pm:<domain>", inserted by portmap-plan.sh before the
+#   catch-all below); tcp/443 -> reality-demux 5.39.184.92:8443 (by REALITY key), tcp/80 -> its HTTP 8080 (by Host,
+#   certificates). The demuxer lets 171.22.136.137 in since 16.12 (drop-in 20-vg-ru-2.conf on server07).
+# 171.22.136.146 -> m.worsechole.casa 174.140.226.131 (S1, our test brigade on Swify), 1:1 every port except 22.
+# Nothing is decrypted. Counters only, no log statements (no user addresses anywhere on disk).
+# Reload ONLY with `nft -f /etc/nftables.conf` (never systemctl restart/stop nftables: that flushes every table).
+table inet gen_relay
+delete table inet gen_relay
+
+table inet gen_relay {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept
+		ct state established,related accept
+		ct state invalid drop
+		meta l4proto { icmp, ipv6-icmp } accept
+		tcp dport 22 accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state established,related accept
+		ct state invalid drop
+		ct status dnat accept
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat;
+		iifname "ens3" ip daddr 171.22.136.138 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:138"
+		iifname "ens3" ip daddr 171.22.136.138 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:138"
+		iifname "ens3" ip daddr 171.22.136.139 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:139"
+		iifname "ens3" ip daddr 171.22.136.139 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:139"
+		iifname "ens3" ip daddr 171.22.136.140 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:140"
+		iifname "ens3" ip daddr 171.22.136.140 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:140"
+		iifname "ens3" ip daddr 171.22.136.141 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:141"
+		iifname "ens3" ip daddr 171.22.136.141 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:141"
+		iifname "ens3" ip daddr 171.22.136.142 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:142"
+		iifname "ens3" ip daddr 171.22.136.142 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:142"
+		iifname "ens3" ip daddr 171.22.136.143 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:143"
+		iifname "ens3" ip daddr 171.22.136.143 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:143"
+		iifname "ens3" ip daddr 171.22.136.144 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:144"
+		iifname "ens3" ip daddr 171.22.136.144 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:144"
+		iifname "ens3" ip daddr 171.22.136.145 tcp dport 443 counter dnat ip to 5.39.184.92:8443 comment "demux:145"
+		iifname "ens3" ip daddr 171.22.136.145 tcp dport 80 counter dnat ip to 5.39.184.92:8080 comment "demux-http:145"
+		iifname "ens3" ip daddr 171.22.136.146 tcp dport != 22 counter dnat ip to 174.140.226.131 comment "s1:m.worsechole.casa"
+		iifname "ens3" ip daddr 171.22.136.146 meta l4proto udp counter dnat ip to 174.140.226.131 comment "s1:m.worsechole.casa"
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat;
+		oifname "ens3" ct status dnat counter masquerade
+	}
+}

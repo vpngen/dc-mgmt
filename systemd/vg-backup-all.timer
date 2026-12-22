@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily brigade backup of all servers at 03:40 UTC (before the 14:03 ingest, after the night minimum)
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

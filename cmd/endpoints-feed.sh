@@ -56,6 +56,10 @@ COPY (
         -- a slot. Every row has endpoint_num = 0 today; the filter keeps the feed
         -- from silently changing shape if secondary endpoints ever appear.
         WHERE pe.endpoint_num = 0
+        -- V-seat identities (198.18.0.0/15) are internal; the monitor refuses the
+        -- whole feed (HTTP 400) if one is present. A V seat's public face is its
+        -- X address, which is already in the list.
+          AND NOT pe.endpoint_ipv4 <<= '198.18.0.0/15'
         ORDER BY pe.endpoint_ipv4
 ) TO STDOUT WITH (FORMAT csv, HEADER)
 SQL

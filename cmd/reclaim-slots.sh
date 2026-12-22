@@ -66,7 +66,14 @@ EOSQL
         # The base32 id is the same for every instance of a brigade, so the
         # control node is what selects which copy dies. The live main lives on
         # a different node and is untouched.
-        if sudo -u vgvpnapi ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        #
+        # setsid: sudo runs its command in a pty (Defaults use_pty) and flips
+        # the invoking terminal to raw mode for the duration, restoring what it
+        # found on exit. With --parallel several sudos overlap, each "restores"
+        # the raw mode the previous one set, and the operator's terminal is
+        # left without newline translation (2026-09-28, --parallel 4). No
+        # controlling tty means no pty and nothing to restore.
+        if setsid -w sudo -u vgvpnapi ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
                 -o ConnectTimeout="${SSH_TIMEOUT}" "_serega_@${ctrl}" \
                 destroy -force -id "${b32}" >/dev/null 2>&1; then
                 :

@@ -46,6 +46,7 @@ if [ "addbrigade" = "${cmd}" ]; then
         IPSEC_CONFIGS="${IPSEC_CONFIGS}" \
         PROTO0_CONFIGS="${PROTO0_CONFIGS}" \
         VIP_INTERNAL_NETWORKS="${VIP_INTERNAL_NETWORKS}" \
+        NOT_ENDPOINT_NETWORKS="${NOT_ENDPOINT_NETWORKS}" \
         "${basedir}"/addbrigade "$@"
 elif [ "delbrigade" = "${cmd}" ]; then
         DC_ID="${DC_ID}" \

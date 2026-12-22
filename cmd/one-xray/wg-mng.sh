@@ -1,0 +1,908 @@
+#!/bin/bash
+
+PS4='+\011$(date)\011 '
+#set -x
+
+# no need to decode "+" symbol, %XX only and filter to base64 plus additionals from second parameter
+function ud_b64() { echo -e "${1//%/\\x}" | sed "s/[^[:alnum:]\+\/=$2]//g"; }
+
+function nacl_d() {
+    nacl_d_ret=$1
+    nacl pubkey < /vg-endpoint.json >/dev/null 2>&1
+    if [ $? -ne 0 ]; then
+        echo "{\"code\": \"147\", \"error\": \"Nacl command not found or endpoint private key is invalid\"}"
+        exit 0
+    fi
+    nacl_d_ret=`echo -n "${nacl_d_ret}" | nacl -b unseal /vg-endpoint.json`
+    local nacl_d_ret_len=`echo -n "${nacl_d_ret}" | base64 -d | wc -c`
+    if [ $? -ne 0 ]; then
+        echo "{\"code\": \"148\", \"error\": \"$2 cannot be decrypted\"}"
+        exit 0
+    fi
+    if [[ ! -z "$3" && $3 -ge 0 && ( ${nacl_d_ret_len} -lt $3 || ( ! -z "$4" && ${nacl_d_ret_len} -gt $4 ) ) ]]; then
+        echo -n "{\"code\": \"149\", \"error\": \"$2 is less than $3"
+        [ ! -z "$4" ] && echo -n " or greater than $4"
+        echo " characters long\"}"
+        exit 0
+    fi
+    return 0
+}
+
+# Root-namespace rules outlive a slot restart, while peer_add is replayed at every start:
+# add a rule only when the identical rule is not there yet (kvm-ep-31, 2026-10-26: two
+# copies per brigade after two restarts).
+function ip6t_once() { ip6tables "${@/#-A/-C}" >/dev/null 2>&1 || ip6tables "$@"; }
+
+spinlock="`[ ! -z \"${TMPDIR}\" ] && echo -n \"${TMPDIR}/\" || echo -n \"/tmp/\" ; basename \"${0}.spinlock\"`"
+trap "rm -f \"${spinlock}\" 2>/dev/null" EXIT
+while [ -f "${spinlock}" ] ; do
+    sleep 0.1
+done
+touch "${spinlock}" 2>/dev/null
+
+function set_unset_bandwidth_limit {
+    [ -x /etc/openvpn/openvpn-tc.sh -a -f /opt/openvpn-"$1"/hosts ] \
+        && unshare --mount /bin/bash -c "mount --bind /opt/openvpn-\"$1\"/hosts /etc/hosts && \
+            ip netns exec \"ns$1\" su nobody -s /bin/bash /bin/bash -c \"/etc/openvpn/openvpn-tc.sh update $1 $2 $3 $4\""
+
+    [ -f /opt/outline-ss-"$1"/outline-ss-server.config ] \
+        && client_uid="`echo \"$2\" | sed 's/\//_/g;s/\+/-/g'`" \
+        && sed -i '/^  - id: '"${client_uid}"'/,/^  - id: /{s/^    recv_limit: [0-9][0-9]*/    recv_limit: '"$((${3:-10240}*128))"'/}' /opt/outline-ss-"$1"/outline-ss-server.config \
+        && sed -i '/^  - id: '"${client_uid}"'/,/^  - id: /{s/^    send_limit: [0-9][0-9]*/    send_limit: '"$((${4:-10240}*128))"'/}' /opt/outline-ss-"$1"/outline-ss-server.config \
+        && fgrep -q "  - id: ${client_uid}" /opt/outline-ss-"$1"/outline-ss-server.config && /usr/bin/systemctl reload outline-ss-ns@"$1"
+
+    ip="`ip netns exec \"ns$1\" wg show \"$1\" allowed-ips | fgrep \"$2\" | cut -d $'\t' -f 2 | sed 's/^[^0-9]*\([0-9]*\.[0-9]*\.[0-9]*\.[0-9]*\).*$/\1/'`"
+
+    ip_byte3=`echo "$ip" | cut -d . -f 3`
+    handle=`printf "%x\n" "$ip_byte3"`
+    ip_byte4=`echo "$ip" | cut -d . -f 4`
+    hash=`printf "%x\n" "$ip_byte4"`
+    classid=`printf "%x\n" $(( 256 * ip_byte3 + ip_byte4 ))`
+
+    ip netns exec "ns$1" tc filter del dev "$1" parent 1:0 protocol ip prio 1 handle 2:"${hash}":"${handle}" u32 ht 2:"${hash}": 2>/dev/null
+    ip netns exec "ns$1" tc class del dev "$1" classid 1:"$classid" 2>/dev/null
+    ip netns exec "ns$1" tc filter del dev "$1" parent ffff:0 protocol ip prio 1 handle 3:"${hash}":"${handle}" u32 ht 3:"${hash}": 2>/dev/null
+
+    if [ ! -z "$3" -a ! -z "$4" ]; then
+        ip netns exec "ns$1" tc class add dev "$1" parent 1: classid 1:"$classid" htb rate "$3"kbit \
+        && ip netns exec "ns$1" tc filter add dev "$1" parent 1:0 protocol ip prio 1 handle 2:"${hash}":"${handle}" u32 \
+            ht 2:"${hash}": match ip dst "$ip"/32 flowid 1:"$classid" \
+        && ip netns exec "ns$1" tc filter add dev "$1" parent ffff:0 protocol ip prio 1 handle 3:"${hash}":"${handle}" u32 \
+            ht 3:"${hash}": match ip src "$ip"/32 police rate "$4"kbit burst 80k drop flowid :"$classid"
+    fi
+
+    return $?
+}
+
+if [ "$1" == "replay" ]; then
+    replay="true"
+fi
+
+function replay_log {
+    [ ! -z "${replay}" ] && return 0
+    case "$1" in
+        "/?bw_set" | "/?peer_add" | "/?wg_block")
+            echo "$4" >> "/etc/wireguard/${3}.replay"
+        ;;
+        "/?bw_unset" | "/?peer_del" | "/?wg_unblock")
+            declare -A cm=( [bw_unset]=bw_set [peer_del]=peer_add [wg_unblock]=wg_block )
+            while read line; do
+                ud_b64 "$line" "?_&" | fgrep -q "/?${cm[${1##/\?}]}=$2"
+                [ $? -eq 1 ] &&
+                    echo $line
+            done < "/etc/wireguard/${3}.replay" > "/etc/wireguard/${3}.replay.tmp"
+            mv -f "/etc/wireguard/${3}.replay.tmp" "/etc/wireguard/${3}.replay"
+        ;;
+    esac
+}
+
+r=read;
+e=echo;
+$r a b c;
+z=$r;
+while [ ${#z} -gt 2 ]; do
+        $r z;
+done;
+f=(`$e $b|sed 's/^[^=]*=//i'| sed 's/&/\n--/g'`);
+t=(`$e $b|sed 's/=.*//'`);
+h="HTTP/1.0";
+o="$h 200 OK";
+$e -e "$o\r\n\r";
+case "${t}" in
+        "/?bw_set" | "/?bw_unset")
+                if [ -z "${f[0]}" ]; then
+                    echo "{\"code\": \"129\", \"error\": \"peer public key is not defined\"}"
+                    exit 0
+                else
+                    f[0]=`ud_b64 "${f[0]}"`
+                fi
+                for v in "${f[@]:1}"; do
+                        case "${v}" in
+                                "--wg-public-key="* )
+                                        v=`ud_b64 "${v}"`
+                                        wpk="${v#*=}"
+                                ;;
+                                "--up-kbit="* )
+                                        v=`ud_b64 "${v}"`
+                                        uprate="${v#*=}"
+                                ;;
+                                "--down-kbit="* )
+                                        v=`ud_b64 "${v}"`
+                                        downrate="${v#*=}"
+                                ;;
+                        esac
+                done
+                if [ ! -z "${wpk}" ]; then
+                    for ns in `ip netns list | cut -d \  -f 1`; do
+                        wgi="`ip netns exec \"${ns}\" wg show all public-key | fgrep \"${wpk}\" | cut -d $'\t' -f 1`"
+                        if [ ! -z "${wgi}" ]; then
+                            break
+                        fi
+                    done
+                fi
+                if [ -z "${wgi}" ]; then
+                    echo "{\"code\": \"128\", \"error\": \"no interface found for supplied public key\"}"
+                    exit 0
+                fi
+                if [ "${t}" == "/?bw_set" ]; then
+                    if [ -z "${uprate}" -o `expr ${uprate%[^0-9]*} + 0` -le 0 ]; then
+                        echo "{\"code\": \"144\", \"error\": \"upload rate parameter up-kbit is not set, zero or not a number\"}"
+                        exit 0
+                    fi
+                    if [ -z "${downrate}" -o `expr ${downrate%[^0-9]*} + 0` -le 0 ]; then
+                        echo "{\"code\": \"145\", \"error\": \"download rate parameter down-kbit is not set, zero or not a number\"}"
+                        exit 0
+                    fi
+                else
+                    uprate="10240"
+                    downrate="10240"
+                fi
+                set_unset_bandwidth_limit "${wgi}" "${f[0]}" "${downrate%[^0-9]*}" "${uprate%[^0-9]*}"
+                [ $? -eq 0 ] && replay_log "${t}" "${f[0]}" "${wgi}" "${b}"
+                echo "{\"code\": \"$?\"}"
+        ;;
+        "/?peer_add" | "/?peer_del" | "/?stat" )
+                if [ -z "${f[0]}" ]; then
+                    echo "{\"code\": \"129\", \"error\": \"peer public key is not defined\"}"
+                    exit 0
+                else
+                    f[0]=`ud_b64 "${f[0]}"`
+                fi
+                if [ "${t}" == "/?peer_add" -o "${t}" == "/?peer_del" ]; then
+                    for v in "${f[@]:1}"; do
+                            case "${v}" in
+                                    "--wg-public-key="* )
+                                            v=`ud_b64 "${v}"`
+                                            wpk="${v#*=}"
+                                    ;;
+                                    "--wg-psk-key="* )
+                                            v=`ud_b64 "${v}"`
+                                            wpsk="${v#*=}"
+                                            nacl_d "${wpsk}" "Wireguard preshared key" -1
+                                            wpsk="${nacl_d_ret}"
+                                    ;;
+                                    "--allowed-ips="* )
+                                            v=`ud_b64 "${v}" ",\.:"`
+                                            addrs="${v#*=}"
+                                    ;;
+                                    "--control-host="* )
+                                            v=`ud_b64 "${v}" ":"`
+                                            ctrl="${v#*=}"
+                                    ;;
+                                    "--l2tp-username="* )
+                                            v=`ud_b64 "${v}" "_"`
+                                            l2tp_usr="${v#*=}"
+                                            nacl_d "${l2tp_usr}" "L2TP username" 12 16
+                                            l2tp_usr=`echo "${nacl_d_ret}" | base64 -d | sed "s/[^a-zA-Z0-9_]//g"`
+                                    ;;
+                                    "--l2tp-password="* )
+                                            v=`ud_b64 "${v}"`
+                                            l2tp_pwd="${v#*=}"
+                                            nacl_d "${l2tp_pwd}" "L2TP user password" 16 64
+                                            l2tp_pwd=`echo "${nacl_d_ret}" | base64 -d | tr -d "\042\047\140"`
+                                    ;;
+                                    "--openvpn-client-csr="* )
+                                            v=`ud_b64 "${v}"`
+                                            openvpn_csr="${v#*=}"
+                                    ;;
+                                    "--cloak-uid="* )
+                                            v=`ud_b64 "${v}"`
+                                            cloak_uid="${v#*=}"
+                                            nacl_d "${cloak_uid}" "Cloak UID" 16 16
+                                            cloak_uid="${nacl_d_ret}"
+                                    ;;
+                                    "--outline-ss-password="* )
+                                            v=`ud_b64 "${v}"`
+                                            outline_ss_pwd="${v#*=}"
+                                            nacl_d "${outline_ss_pwd}" "Outline Shadowsocks user password" 64 128
+                                            outline_ss_pwd=`echo "${nacl_d_ret}" | base64 -d | tr -d "\042\047\140"`
+                                    ;;
+                                    "--p0-id="* )
+                                            v=`ud_b64 "${v}"`
+                                            nacl_d "${v#*=}" "P0 ID" 41 49
+                                            p0_id=`echo "${nacl_d_ret}" | base64 -d | sed "s/[^a-fA-F0-9-]//g"`
+                                            printf "%d\n" "0x${p0_id%%-*}" >/dev/null 2>&1 \
+                                                && xr_short_id="${p0_id%%-*}"
+                                            xr_uuid="${p0_id#*-}"
+                                            xr_uuid="${xr_uuid:0:8}-${xr_uuid:8:4}-${xr_uuid:12:4}-${xr_uuid:16:4}-${xr_uuid:20}"
+                                            xr_uuid=`echo "${xr_uuid}" | sed "s/[^a-fA-F0-9-]//g"`
+                                            [ "${#xr_uuid}" -ne 36 ] && xr_uuid=
+                                    ;;
+                            esac
+                    done
+                else
+                    wpk="${f[0]}"
+                fi
+                if [ ! -z "${wpk}" ]; then
+                    for ns in `ip netns list | cut -d \  -f 1`; do
+                        wgi="`ip netns exec \"${ns}\" wg show all public-key | fgrep \"${wpk}\" | cut -d $'\t' -f 1`"
+                        if [ ! -z "${wgi}" ]; then
+                            break
+                        fi
+                    done
+                fi
+                if [ -z "${wgi}" ]; then
+                    echo "{\"code\": \"128\", \"error\": \"no interface found for supplied public key\"}"
+                    exit 0
+                fi
+                if [ "${t}" == "/?peer_add" -a -z "${addrs}" ]; then
+                    echo "{\"code\": \"136\", \"error\": \"allowed ips pool can not be empty\"}"
+                    exit 0
+                fi
+                if [ "${t}" == "/?peer_add" -a ! -z "`ip netns exec \"ns${wgi}\" wg show \"${wgi}\" peers | fgrep \"${f[0]}\"`" ]; then
+                    echo "{\"code\": \"151\", \"error\": \"Wireguard peer public key is duplicated\"}"
+                    exit 0
+                fi
+                # Cloak, OpenVPN-over-Cloak and L2TP/IPsec are no longer provisioned. --cloak-uid,
+                # --openvpn-client-csr and --l2tp-* are still parsed, so that an older control
+                # node keeps working, and are ignored.
+                if [ "${t}" == "/?peer_add" -a ! -z "${xr_uuid}" -a \( "${#xr_short_id}" -lt 8 -o "${#xr_short_id}" -gt 16 \) ]; then
+                    echo "{\"code\": \"156\", \"error\": \"p0-id parameter is set but incorrect or its first part is invalid format\"}"
+                    exit 0
+                fi
+                if [ "${t}" == "/?peer_add" -a ! -z "${xr_short_id}" -a -z "${xr_uuid}" ]; then
+                    echo "{\"code\": \"157\", \"error\": \"p0-id parameter is set but incorrect\"}"
+                    exit 0
+                fi
+                if [ "${t}" == "/?peer_add" ]; then
+                    if [ ! -z "${wpsk}" ]; then
+                        ip netns exec "ns${wgi}" wg set "${wgi}" peer "${f[0]}" allowed-ips "${addrs}" preshared-key <(echo -n "${wpsk}")
+                    else
+                        ip netns exec "ns${wgi}" wg set "${wgi}" peer "${f[0]}" allowed-ips "${addrs}"
+                    fi
+                    ec=$?
+                    if [ ${ec} -eq 0 -a ! -z "${ctrl}" ]; then
+                        av6="`echo \"${addrs}\" | egrep -o \"[0-9a-f:]*:[0-9a-f:]*[0-9a-f:]\"`"
+                        cv6="`echo \"${ctrl}\" | egrep -o \"[0-9a-f:]*:[0-9a-f:]*[0-9a-f:]\"`"
+                        if [ ! -z "${av6}" -a ! -z "${cv6}" ]; then
+                            # The control channel (fdcc:<ipv4>::/48) is keyed on the brigade's own
+                            # address. Behind a shared front the route source is the private corridor
+                            # address, so wg_add records the real one as BRIGADE_IP.
+                            clv4="`sed -n 's/^BRIGADE_IP=//p' /etc/wg-quick-ns.env.${wgi} 2>/dev/null`"
+                            [ -z "${clv4}" ] && clv4="`ip -n \"ns${wgi}\" -4 r get 1.1.1.1 | head -1 | cut -d \  -f 7`"
+                            if [ -z "${clv4}" ]; then
+                                echo "{\"code\": \"140\", \"warning\": \"control interface is not set due to incorrect ip address\"}"
+                                exit 0
+                            fi
+                            chv6="`echo ${clv4} | sed 's/\./\n/g' | xargs printf 'fdcc:%02x%02x:%02x%02x::2' | sed 's/:0000/:/g' | sed 's/:00/:/g'`"
+                            cv6ld=`expr $(printf "%d" "0x${cv6##*:}" 2>/dev/null) + 1`
+                            if [ "$cv6ld" -le 1 -o "$cv6ld" -ge 65535 ] ; then
+                                echo "{\"code\": \"141\", \"warning\": \"control interface is not set due the last number of control host ipv6 address should be from 0x1 to 0xfffd\"}"
+                                exit 0
+                            fi
+
+                            # A slot restart can leave the previous pair alive, half of it inside
+                            # the old namespace, until that namespace's last process exits; the pair
+                            # then disappears and takes the keydesk path with it (kvm-ep-31,
+                            # 2026-10-26: VPN up, vpn.works ERR_CONNECTION_CLOSED). Start clean.
+                            ip link del "${wgi}veth0" 2>/dev/null
+                            ip link add "${wgi}veth0" type veth peer name "${wgi}veth1"
+                            ip addr add "${cv6}/128" dev "${wgi}veth0"
+                            ip link set "${wgi}veth0" up
+                            ip link set "${wgi}veth1" netns "ns${wgi}"
+                            ip -n "ns${wgi}" addr add "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`/128" dev "${wgi}veth1"
+                            ip -n "ns${wgi}" link set "${wgi}veth1" up
+                            ip route add "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`/128" dev "${wgi}veth0"
+                            ip -n "ns${wgi}" route add "${cv6}/128" dev "${wgi}veth1"
+
+                            ip netns exec "ns${wgi}" sysctl -q net.ipv6.conf.all.forwarding=1
+                            ip netns exec "ns${wgi}" ip6tables -t nat -A POSTROUTING -s "${av6}" -d "${cv6}" -p tcp --dport 80 -j MASQUERADE
+                            ip netns exec "ns${wgi}" ip6tables -t nat -A POSTROUTING -s "${av6}" -d "${cv6}" -p tcp --dport 443 -j MASQUERADE
+                            ip netns exec "ns${wgi}" ip6tables -A FORWARD -s "${av6}" -d "${cv6}" -p tcp -m tcp --dport 80 -j ACCEPT
+                            ip netns exec "ns${wgi}" ip6tables -A FORWARD -s "${av6}" -d "${cv6}" -p tcp -m tcp --dport 443 -j ACCEPT
+                            ip netns exec "ns${wgi}" ip6tables -A FORWARD -d "${av6}" -s "${cv6}" -p tcp -j ACCEPT
+                            ip6t_once -t nat -A PREROUTING -s "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -p tcp -m tcp --dport 80 -j DNAT --to-destination [${chv6}]:80
+                            ip6t_once -t nat -A PREROUTING -s "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -p tcp -m tcp --dport 443 -j DNAT --to-destination [${chv6}]:443
+                            ip6t_once -t nat -A POSTROUTING -s "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -d ${chv6} -p tcp -m tcp -j SNAT --to "${chv6%:[0-9a-f]*}:3"
+                            ip6t_once -A FORWARD -s "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -d ${chv6} -p tcp -m tcp --dport 80 -j ACCEPT
+                            ip6t_once -A FORWARD -s "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -d ${chv6} -p tcp -m tcp --dport 443 -j ACCEPT
+                            ip6t_once -A FORWARD -d "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -s ${chv6} -p tcp -j ACCEPT
+
+                            echo "${cv6} vpn.works" > /etc/dnsmasq.hosts."${wgi}:5353"
+                            echo "0.0.0.0 vpn.works" >> /etc/dnsmasq.hosts."${wgi}:5353"
+                            /usr/bin/systemctl reload dnsmasq-ns@"${wgi}:5353"
+                        fi
+                    fi
+                    cv6=
+                    outline_ss_port="`fgrep OUTLINE_SS_PORT /etc/wg-quick-ns.env.${wgi} | cut -d \= -f 2`"
+                    if [ ! -z "${outline_ss_port}" -a ! -z "${outline_ss_pwd}" -a -f "/opt/outline-ss-${wgi}/outline-ss-server.config" ]; then
+                        client_uid="`echo \"${f[0]}\" | sed 's/\//_/g;s/\+/-/g'`"
+                        sed -i '/^  - id: '${client_uid}'/,/^  - id: /{//!d};/^  - id: '${client_uid}'/d' /opt/outline-ss-"${wgi}"/outline-ss-server.config # delete peer section to avoid duplication on replay
+                        echo -e "  - id: ${client_uid}\n    port: ${outline_ss_port}\n    cipher: chacha20-ietf-poly1305\n    secret: ${outline_ss_pwd}\n    recv_limit: 1280000\n    send_limit: 1280000" >> /opt/outline-ss-"${wgi}"/outline-ss-server.config
+                        if [ ! -z "${ctrl}" ]; then
+                            keydesk_ip=`ip netns exec "ns${wgi}" dig +short @1.1.1.1 vpn.works | egrep '^[0-9]' | cat - <(echo "167.235.19.231") | head -1`
+                            echo -e "    redirect:\n      tcp:\n        - \"${keydesk_ip}:80 to 100.125.255.255:8080\"\n        - \"${keydesk_ip}:443 to 100.125.255.255:8443\"" >> /opt/outline-ss-"${wgi}"/outline-ss-server.config
+
+                            av6="`echo \"${addrs}\" | egrep -o \"[0-9a-f:]*:[0-9a-f:]*[0-9a-f:]\"`"
+                            cv6="`echo \"${ctrl}\" | egrep -o \"[0-9a-f:]*:[0-9a-f:]*[0-9a-f:]\"`"
+                            cv6ld=`expr $(printf "%d" "0x${cv6##*:}" 2>/dev/null) + 1`
+
+                            ip netns exec "ns${wgi}" ip6tables -A INPUT -s "${cv6}" -d "${cv6%:[0-9a-f]*}:`printf \"%x\" \"$cv6ld\"`" -p tcp -m tcp -m multiport --sports 80,443 -m comment --comment " ${av6}/" -j ACCEPT
+                        fi
+                        /usr/bin/systemctl reload outline-ss-ns@"${wgi}"
+                    fi
+                    if [ ! -z "${xr_uuid}" -a -f "/opt/xray-${wgi}/config.json" ]; then
+                        jq '(try(.inbounds[] | select(.tag == "vless_tls") | .settings.clients[] | select(.email == "'"${f[0]}"'").shortId) // "********") as $shortId
+                            | del(.inbounds[] | select(.tag == "vless_tls") | .streamSettings.realitySettings.shortIds[] | select (. == $shortId))
+                            | del(.inbounds[] | select(.tag == "vless_tls") | .settings.clients[] | select(.email == "'"${f[0]}"'"))
+                            | (.inbounds[] | select(.tag=="vless_tls")).settings.clients += [{
+                                "id": "'"${xr_uuid}"'",
+                                "email": "'"${f[0]}"'",
+                                "flow": "xtls-rprx-vision",
+                                "shortId": "'"${xr_short_id}"'"}]
+                            | (.inbounds[] | select(.tag=="vless_tls")).streamSettings.realitySettings.shortIds += ["'"${xr_short_id}"'"]
+                            ' /opt/xray-${wgi}/config.json > /opt/xray-${wgi}/config.json.tmp \
+                                && mv -f /opt/xray-${wgi}/config.json{.tmp,}
+                        ip netns exec "ns${wgi}" /usr/sbin/xray api rmi -s 127.0.0.1:10444 vless_tls >/dev/null 2>&1
+                        jq '{"inbounds": [(.inbounds[] | select(.tag=="vless_tls"))]}' /opt/xray-${wgi}/config.json \
+                            | ip netns exec "ns${wgi}" /usr/sbin/xray api adi -s 127.0.0.1:10444 >/dev/null 2>&1
+                        if [ ! -z "${ctrl}" ]; then
+                            cv6="`echo \"${ctrl}\" | egrep -o \"[0-9a-f:]*:[0-9a-f:]*[0-9a-f:]\"`"
+                            jq '(.outbounds[] | select(.tag=="keydesk80")).settings.redirect = "['"${cv6}"']:80"
+                                | (.outbounds[] | select(.tag=="keydesk443")).settings.redirect = "['"${cv6}"']:443"
+                                | (.routing.rules[] | select(.tag=="keydesk80")).user = ["'"${f[0]}"'"]
+                                | (.routing.rules[] | select(.tag=="keydesk443")).user = ["'"${f[0]}"'"]' \
+                                /opt/xray-${wgi}/config.json > /opt/xray-${wgi}/config.json.tmp \
+                                && mv -f /opt/xray-${wgi}/config.json{.tmp,}
+                            ip netns exec "ns${wgi}" /usr/sbin/xray api rmo -s 127.0.0.1:10444 keydesk80 keydesk443 >/dev/null 2>&1
+                            jq '{"outbounds": [(.outbounds[] | select(.tag=="keydesk80" or .tag=="keydesk443"))]}' /opt/xray-${wgi}/config.json \
+                               | ip netns exec "ns${wgi}" /usr/sbin/xray api ado -s 127.0.0.1:10444 >/dev/null 2>&1
+                            ip netns exec "ns${wgi}" /usr/sbin/xray api rmrules -s 127.0.0.1:10444 keydesk80 keydesk443 >/dev/null 2>&1
+                            #!!! BUG XRAY API: we need to import all routing rules but changed
+                            #jq '{"routing": {"rules": [(.routing.rules[] | select(.tag=="keydesk80" or .tag=="keydesk443"))]}}' /opt/xray-${wgi}/config.json \
+                            jq '{"routing": {"rules": [.routing.rules[]]}}' /opt/xray-${wgi}/config.json \
+                               | ip netns exec "ns${wgi}" /usr/sbin/xray api adrules -s 127.0.0.1:10444 >/dev/null 2>&1
+                        fi
+                    fi
+                    if [ ! -z "${cv6}" ]; then
+                        /usr/bin/systemctl start ipsec-keydesk-proxy-80@"${wgi}:${cv6}"
+                        /usr/bin/systemctl start ipsec-keydesk-proxy-443@"${wgi}:${cv6}"
+                    fi
+                    set_unset_bandwidth_limit "${wgi}" "${f[0]}" "10240" "10240"
+                    [ ${ec} -eq 0 ] && replay_log "${t}" "${f[0]}" "${wgi}" "${b}"
+                    echo "{\"code\": \"${ec}\"}"
+                elif [ "${t}" == "/?peer_del" ]; then
+                    av6="`ip netns exec \"ns${wgi}\" wg show ${wgi} allowed-ips | fgrep \"${f[0]}\" | cut -d $'\t' -f 2 | egrep -o \"[0-9a-f:]*:[0-9a-f:]*[0-9a-f:]\"`"
+                    if [ ! -z "${av6}" -a ! -z "`ip netns exec \"ns${wgi}\" ip6tables-save | fgrep \" ${av6}/\"`" ]; then
+                        /usr/bin/systemctl stop ipsec-keydesk-proxy-80@"${wgi}:*"
+                        /usr/bin/systemctl stop ipsec-keydesk-proxy-443@"${wgi}:*"
+
+                        if [ -f "/opt/openvpn-${wgi}/server.conf" -a ! -z "`fgrep -sr \"#${f[0]}\" /opt/openvpn-\"${wgi}\"/ccd/`" ]; then
+                            ip netns exec "ns${wgi}" iptables -D INPUT -i tun+ -d 100.126.0.1 -s 100.126.255.0/24 -p tcp -m multiport --dports 8080,8443 -j ACCEPT
+                            ip netns exec "ns${wgi}" iptables -t nat -D PREROUTING -i tun+ -d 100.126.0.1 -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 8080
+                            ip netns exec "ns${wgi}" iptables -t nat -D PREROUTING -i tun+ -d 100.126.0.1 -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 8443
+                        fi
+
+                        if [ ! -z "`fgrep -s \" #${f[0]}\" /etc/accel-ppp.chap-secrets.\"${wgi}\"`" ]; then
+                            ip netns exec "ns${wgi}" iptables -t nat -D PREROUTING -i l2tp+ -d 100.127.0.1 -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 8080
+                            ip netns exec "ns${wgi}" iptables -t nat -D PREROUTING -i l2tp+ -d 100.127.0.1 -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 8443
+
+                            ext_if="`ip -n \"ns${wgi}\" -4 r get 1.1.1.1 | head -1 | cut -d \  -f 5`"
+                            ip netns exec "ns${wgi}" iptables -D INPUT -i "${ext_if}" -p udp --dport 500 -j ACCEPT
+                            ip netns exec "ns${wgi}" iptables -D INPUT -i "${ext_if}" -p udp --dport 1701 -j ACCEPT
+                            ip netns exec "ns${wgi}" iptables -D INPUT -i "${ext_if}" -p udp --dport 4500 -j ACCEPT
+                        fi
+
+                        echo > /etc/dnsmasq.hosts."${wgi}:5353"
+                        echo > /etc/dnsmasq.hosts."${wgi}:5354"
+                        echo > /etc/dnsmasq.hosts."${wgi}:5355"
+                        /usr/bin/systemctl reload dnsmasq-ns@"${wgi}:5353"
+                        [ -s /etc/accel-ppp.chap-secrets."${wgi}" ] && /usr/bin/systemctl reload dnsmasq-ns@"${wgi}:5354"
+                        [ -f "/opt/openvpn-${wgi}/server.conf" ] && /usr/bin/systemctl reload dnsmasq-ns@"${wgi}:5355"
+
+                        ip netns exec "ns${wgi}" ip6tables-save | fgrep " ${av6}/" | sed "s/^-A /-D /" | sed "s/-D POSTROUTING/-t nat -D POSTROUTING/" | xargs -L 1 ip netns exec "ns${wgi}" ip6tables
+                        c2v6="`ip netns exec \"ns${wgi}\" ip -6 -o a | egrep ' wg[0-9]*veth1 ' | fgrep ' global ' | cut -d \  -f 7 | cut -d \/ -f 1`"
+                        if [ ! -z "${c2v6}" ]; then
+                            ip6tables-save | fgrep " ${c2v6}/" | sed "s/^-A /-D /" | sed "s/-D PREROUTING/-t nat -D PREROUTING/" | sed "s/-D POSTROUTING/-t nat -D POSTROUTING/" | xargs -I {} /bin/bash -c "ip6tables {}"
+                        fi
+                        ip link del "${wgi}veth0"
+                    fi
+                    set_unset_bandwidth_limit "${wgi}" "${f[0]}"
+
+                    if [ -f "/opt/xray-${wgi}/config.json" ]; then
+                        jq '(try(.inbounds[] | select(.tag == "vless_tls") | .settings.clients[] | select(.email == "'"${f[0]}"'").shortId) // "********") as $shortId
+                            | del(.inbounds[] | select(.tag == "vless_tls") | .streamSettings.realitySettings.shortIds[] | select (. == $shortId))
+                            | del(.inbounds[] | select(.tag == "vless_tls") | .settings.clients[] | select(.email == "'"${f[0]}"'"))' \
+                            /opt/xray-${wgi}/config.json > /opt/xray-${wgi}/config.json.tmp \
+                                && mv -f /opt/xray-${wgi}/config.json{.tmp,}
+                        ip netns exec "ns${wgi}" /usr/sbin/xray api rmi -s 127.0.0.1:10444 vless_tls >/dev/null 2>&1
+                        jq '{"inbounds": [(.inbounds[] | select(.tag=="vless_tls"))]}' /opt/xray-${wgi}/config.json \
+                            | ip netns exec "ns${wgi}" /usr/sbin/xray api adi -s 127.0.0.1:10444 >/dev/null 2>&1
+                        if [ "`jq -Mc '(.routing.rules[] | select(.tag==\"keydesk80\")).user' /opt/xray-${wgi}/config.json`" == "[\"${f[0]}\"]" ]; then
+                            jq '(.routing.rules[] | select(.tag=="keydesk80")).user = ["***dummy_user***"]
+                                | (.routing.rules[] | select(.tag=="keydesk443")).user = ["***dummy_user***"]' \
+                                /opt/xray-${wgi}/config.json > /opt/xray-${wgi}/config.json.tmp \
+                                && mv -f /opt/xray-${wgi}/config.json{.tmp,}
+                            # !!! BUG XRAY API: does not tear established connections
+                            #ip netns exec "ns${wgi}" /usr/sbin/xray api rmrules -s 127.0.0.1:10444 keydesk80 keydesk443 2>&1 >/dev/null
+                            ### !!! BUG XRAY API: we need to import all routing rules but changed
+                            ###jq '{"routing": {"rules": [(.routing.rules[] | select(.tag=="keydesk80" or .tag=="keydesk443"))]}}' /opt/xray-${wgi}/config.json \
+                            #jq '{"routing": {"rules": [.routing.rules[]]}}' /opt/xray-${wgi}/config.json \
+                            #   | ip netns exec "ns${wgi}" /usr/sbin/xray api adrules -s 127.0.0.1:10444 >/dev/null 2>&1
+                            pgrep -ax xray | fgrep "${wgi}/" | cut -d ' ' -f 1 | xargs -I {} kill -HUP {}
+                        fi
+                    fi
+
+                    if [ -f "/opt/outline-ss-${wgi}/outline-ss-server.config" ]; then
+                        client_uid="`echo \"${f[0]}\" | sed 's/\//_/g;s/\+/-/g'`"
+                        sed -i '/^  - id: '${client_uid}'/,/^  - id: /{//!d};/^  - id: '${client_uid}'/d' /opt/outline-ss-"${wgi}"/outline-ss-server.config
+                        /usr/bin/systemctl reload outline-ss-ns@"${wgi}"
+                    fi
+
+                    if [ -f "/opt/cloak-${wgi}/ck-server.json" ]; then
+                        cloak_uid_base64url="`fgrep -r \"#${f[0]}\" /opt/openvpn-\"${wgi}\"/ccd/ 2>/dev/null | cut -d ' ' -f 2 | sed 's/\//_/g;s/\+/-/g'`"
+                        [ -z "${cloak_uid_base64url}" ] \
+                            && cloak_uid_base64url="`fgrep \"#${f[0]}\" /opt/cloak-\"${wgi}\"/userinfo/userlist 2>/dev/null | cut -d ' ' -f 2 | sed 's/\//_/g;s/\+/-/g'`"
+                        [ ! -z "${cloak_uid_base64url}" ] \
+                            && ip netns exec "ns${wgi}" curl -s --max-time 3 -X DELETE "http://127.0.0.1:10443/admin/users/${cloak_uid_base64url}" >/dev/null 2>&1
+
+                        fgrep -r "#${f[0]}" /opt/openvpn-"${wgi}"/ccd/ 2>/dev/null | cut -d \: -f 1 | xargs rm -f
+                        sed -i "s#^\#${f[0]} .*#_DUMMY_LINE_#;/_DUMMY_LINE_/d" /opt/cloak-"${wgi}"/userinfo/userlist 2>/dev/null
+                    fi
+
+                    sed -i "s# \#${f[0]}#_DUMMY_LINE_#;/_DUMMY_LINE_/d" /etc/accel-ppp.chap-secrets."${wgi}" 2>/dev/null
+
+                    ip netns exec "ns${wgi}" wg set "${wgi}" peer "${f[0]}" remove
+                    [ $? -eq 0 ] && replay_log "${t}" "${f[0]}" "${wgi}" "${b}"
+                    echo "{\"code\": \"$?\"}"
+                else
+                    # INFO: use new statistics executable and exit
+                    # one-xray: a brigade served by a shared xray (its own or its neighbour's) gets
+                    # the shared process's counters, cut down to its own peers. Prints nothing and
+                    # fails for any other slot, which then takes the usual path below.
+                    [ -x "/stats" -a -x /usr/local/sbin/slot-one-xray ] && /usr/local/sbin/slot-one-xray stat "${wgi}" && exit 0
+                    [ -x "/stats" ] && /stats -wgi "${wgi}" && exit 0
+
+                    outline_ss_port="`fgrep OUTLINE_SS_PORT /etc/wg-quick-ns.env.${wgi} | cut -d \= -f 2`"
+                    echo -n "{\"code\": \"0\", \"data\": {\"aggregated\": {\"wireguard\":1,\"ipsec\":0,\"cloak-openvpn\":0,\"outline-ss\":1}, \"traffic\": "
+                    (
+                        ip netns exec "ns${wgi}" wg show "${wgi}" transfer 2>/dev/null | tr "\t" " " | sed "s/^/wireguard /" ;
+                        join -j 1 -a 1 -e 0 -o 1.6,2.2,2.3 \
+                            <(cat /etc/accel-ppp.chap-secrets."${wgi}" | tr -d \" | sort -k1,1) \
+                            <(ip netns exec "ns${wgi}" accel-cmd -4 -t 3 show sessions username,rx-bytes-raw,tx-bytes-raw | tail -n +3 | tr -d " \r" | tr "|" " " | sort -k 1,1 -u) \
+                            | sed "s/^#/ipsec /" ;
+                        join -j 1 -a 1 -e 0 -o 1.2,2.3,2.4 \
+                            <(grep -rH '^#' /opt/openvpn-"${wgi}"/ccd/ 2>/dev/null | sed 's#^.*/\([^/]*\):\##\1 #' | sort -k1,1) \
+                            <(cat /opt/openvpn-"${wgi}"/status.log 2>/dev/null | tr ',' ' ' | sort -k1,1) \
+                            | sed "s/^/cloak-openvpn /" ;
+                        ip netns exec "ns${wgi}" curl -s --max-time 3 "http://127.0.0.1:${outline_ss_port}/metrics" \
+                            | fgrep 'shadowsocks_data_bytes{' \
+                            | awk -F \" '{if ($4=="c<p") down[$2]=down[$2]+substr($NF,3); if ($4=="c>p") up[$2]=up[$2]+substr($NF,3)} END {for (i in down) print i,up[i],down[i]}' \
+                            | sed 's/_/\//g;s/\-/+/g' | sed "s/^/outline-ss /" ;
+                    ) | jq -c -R -s 'split("\n") | map(select(length > 0) | split(" ")) | map({ (.[1]): { (.[0]): {"received": .[2], "sent": .[3]} } }) | reduce .[] as $item ({}; . *= $item) ' | tr -d '\n'
+                    echo -n ", \"last-seen\": "
+                    (
+                        ip netns exec "ns${wgi}" wg show "${wgi}" latest-handshakes 2>/dev/null | tr "\t" " " | sed "s/^/wireguard /" ;
+                        join -j 1 -a 1 -e 0 -o 1.6,2.2 \
+                            <(cat /etc/accel-ppp.chap-secrets."${wgi}" | tr -d \" | sort -k1,1) \
+                            <(ip netns exec "ns${wgi}" accel-cmd -4 -t 3 show sessions username | tail -n +3 | tr -d " \r" | tr "|" " " | sed 's/$/ '`date +%s`'/' | sort -k 1,1 -u) \
+                            | sed "s/^#/ipsec /" ;
+                        join -j 1 -a 1 -e 0 -o 1.2,2.7 \
+                            <(grep -rH '^#' /opt/openvpn-"${wgi}"/ccd/ 2>/dev/null | sed 's#^.*/\([^/]*\):\##\1 #' | sort -k1,1) \
+                            <(cat /opt/openvpn-"${wgi}"/status.log 2>/dev/null | tr ',' ' ' | sed 's/$/ '`date +%s`'/' | sort -k1,1) \
+                            | sed "s/^/cloak-openvpn /" ;
+                        cat /opt/outline-ss-"${wgi}"/authdb.log 2>/dev/null | cut -d ' ' -f 1,4 | sed 's/_/\//g;s/\-/+/g' | sed "s/^/outline-ss /" ;
+                    ) | jq -c -R -s 'split("\n") | map(select(length > 0) | split(" ")) | map({ (.[1]): { (.[0]): {"timestamp": .[2]} } }) | reduce .[] as $item ({}; . *= $item) ' | tr -d '\n'
+                    echo -n ", \"endpoints\": "
+                    (
+                        ip netns exec "ns${wgi}" wg show "${wgi}" endpoints 2>/dev/null | tr "\t" " " | sed "s/^/wireguard /" ;
+                        join -j 1 -a 1 -e "(none)" -o 1.6,2.2 \
+                            <(cat /etc/accel-ppp.chap-secrets."${wgi}" | tr -d \" | sort -k1,1) \
+                            <(ip netns exec "ns${wgi}" accel-cmd -4 -t 3 show sessions username,calling-sid | tail -n +3 | tr -d " \r" | tr "|" " " | sort -k 1,1 -u) \
+                            | sed "s/^#/ipsec /" ;
+                        join -1 3 -2 1 -a 1 -e "(none)" -o 1.2,2.2 \
+                            <(grep -rH '^#' /opt/openvpn-"${wgi}"/ccd/ 2>/dev/null | sed 's#^.*/\([^/]*\):\##\1 #' | sort -k3,3) \
+                            <(cat /opt/cloak-"${wgi}"/userinfo/userauthdb.log 2>/dev/null | sort -k1,1) \
+                            | sed "s/^/cloak-openvpn /" ;
+                        cat /opt/outline-ss-"${wgi}"/authdb.log 2>/dev/null | cut -d ' ' -f 1,3 | sed 's/_/\//g;s/\-/+/g' | sed "s/^/outline-ss /" ;
+                    ) | sed 's#\.[0-9]*:[0-9]*#.0/24#g' | sed 's#\.[0-9]*$#.0/24#g' \
+                        | jq -c -R -s 'split("\n") | map(select(length > 0) | split(" ")) | map({ (.[1]): { (.[0]): {"subnet": .[2]} } }) | reduce .[] as $item ({}; . *= $item) ' | tr -d '\n'
+                    echo "}, \"timestamp\": \"$(date +%s)\"}"
+                fi
+        ;;
+        "/?wg_add" )
+                if [ -z "${f[0]}" ]; then
+                    echo "{\"code\": \"131\", \"error\": \"Wireguard interface private key is not defined\"}"
+                    exit 0
+                else
+                    f[0]=`ud_b64 "${f[0]}"`
+                    nacl_d "${f[0]}" "Wireguard interface private key" 32 32
+                    f[0]="${nacl_d_ret}"
+                fi
+                if [ ! -z "`fgrep -s \"${f[0]}\" /etc/wireguard/wg[0-9]*.conf`" ]; then
+                    echo "{\"code\": \"135\", \"error\": \"Wireguard interface private key is duplicated\"}"
+                    exit 0
+                fi
+                for i in {0..254}; do
+                    if [ ! -f "/etc/wireguard/wg${i}.conf" ]; then
+                        wgcnt="${i}"
+                        wgi="wg${i}"
+                        break
+                    fi
+                done
+                if [ -z "${wgi}" ]; then
+                    echo "{\"code\": \"132\", \"error\": \"there are no free Wireguard interfaces\"}"
+                    exit 0
+                fi
+                wg_port="51820"
+                for v in "${f[@]:1}"; do
+                        case "${v}" in
+                                "--internal-nets="* )
+                                        v=`ud_b64 "${v}" ",\.:"`
+                                        addrs="${v#*=}"
+                                ;;
+                                "--external-ip="* )
+                                        v=`ud_b64 "${v}" "\."`
+                                        ext_ip_nm="${v#*=}"
+                                ;;
+                                "--external-gateway="* )
+                                        v=`ud_b64 "${v}" "\."`
+                                        ext_gw="${v#*=}"
+                                ;;
+                                "--l2tp-preshared-key="* )
+                                        v=`ud_b64 "${v}"`
+                                        l2tp_psk="${v#*=}"
+                                        nacl_d "${l2tp_psk}" "L2TP server preshared key" 16 64
+                                        l2tp_psk=`echo "${nacl_d_ret}" | base64 -d | tr -d "\042\047\140"`
+                                ;;
+                                "--wireguard-port="* )
+                                        wg_port="${v#*=}"
+                                        wg_port="${wg_port%%[^0-9]*}"
+                                ;;
+                                "--cloak-domain="* )
+                                        v=`ud_b64 "${v}" "\.\-"`
+                                        cloak_domain=`echo "${v#*=}" | grep -E "^[a-zA-Z0-9]+([-.]?[a-zA-Z0-9]+)*\.[a-zA-Z]+$"`
+                                ;;
+                                "--openvpn-ca-crt="* )
+                                        v=`ud_b64 "${v}"`
+                                        openvpn_ca_crt="${v#*=}"
+                                ;;
+                                "--openvpn-ca-key="* )
+                                        v=`ud_b64 "${v}"`
+                                        openvpn_ca_key="${v#*=}"
+                                        nacl_d "${openvpn_ca_key}" "OpenVPN CA key"
+                                        openvpn_ca_key="${nacl_d_ret}"
+                                ;;
+                                "--outline-ss-port="* )
+                                        outline_ss_port="${v#*=}"
+                                        outline_ss_port="${outline_ss_port%%[^0-9]*}"
+                                ;;
+                                "--p0-domain="* )
+                                        v=`ud_b64 "${v}" "\.\-\,"`
+                                        xr_domain=`echo "${v#*=}" | grep -E "^([a-zA-Z0-9]+([-.]?[a-zA-Z0-9]+)*\.[a-zA-Z]+,?)*$"`
+                                ;;
+                                "--shared-ip="* )
+                                        v=`ud_b64 "${v}" "\."`
+                                        shared_ip_nm="${v#*=}"
+                                ;;
+                        esac
+                done
+                if [ -z "${addrs}" ]; then
+                    echo "{\"code\": \"133\", \"error\": \"mandatory parameter internal-nets is not set\"}"
+                    exit 0
+                fi
+                if [ -z "${ext_ip_nm}" ]; then
+                    echo "{\"code\": \"134\", \"error\": \"mandatory parameter external-ip is not set\"}"
+                    exit 0
+                fi
+                # /etc/wg-front.map, one "<brigade ipv4> <shared public ipv4>" per line, makes the
+                # endpoint decide by itself, with no --shared-ip from the control node:
+                #   107.181.151.246 107.181.151.246   the address is a two-seat slot; its first
+                #                                     brigade is built behind the front already
+                #   198.18.0.1      107.181.151.246   a second seat: an identity that is on no NIC
+                #                                     and is served through 107.181.151.246
+                if [ -z "${shared_ip_nm}" -a -f /etc/wg-front.map ]; then
+                    shared_ip_nm="`awk -v ip=\"${ext_ip_nm%%/[0-9]*}\" '$1 == ip {print $2; exit}' /etc/wg-front.map`"
+                fi
+                if [ ! -z "${shared_ip_nm}" ]; then
+                    # Shared public address (wg-front.sh). external-ip stays the brigade's own
+                    # address (BRIGADE_IP): it keys the control channel and the reverse.domains
+                    # lookup. The slot itself is served through the front namespace of
+                    # shared-ip, on the private corridor 172.31.<N>.0/30. At most two slots
+                    # share an address: the first is primary (gets tcp/80 and tcp/443), the
+                    # second is reached through the primary's xray (Reality fallback chain).
+                    brigade_ip="${ext_ip_nm%%/[0-9]*}"
+                    if [ ! -z "${shared_ip_nm##*/[0-9]*}" ]; then
+                        for wa in `cat /ip_wan.txt 2>/dev/null | sed 's/\s*,\s*/ /g'`; do
+                            if [ "${wa##${shared_ip_nm}/}" != "${wa}" ]; then
+                                shared_ip_nm="`echo \"${wa}\" | cut -d \| -f 1`"
+                                shared_gw="`echo \"${wa}\" | cut -d \| -f 2`"
+                                break
+                            fi
+                        done
+                    fi
+                    shared_ip="${shared_ip_nm%%/[0-9]*}"
+                    front_role="primary"
+                    front_if="`ip -4 -o a | fgrep \" ${shared_ip_nm} \" | cut -d \  -f 2`"
+                    front_primary="`fgrep -lx \"PUBLIC_IP=${shared_ip}\" /etc/wg-quick-ns.env.wg* 2>/dev/null | sed 's#^.*/wg-quick-ns.env.##'`"
+                    if [ ! -z "${front_primary}" ]; then
+                        if [ `echo "${front_primary}" | wc -l` -ge 2 ]; then
+                            echo "{\"code\": \"161\", \"error\": \"shared-ip already serves two brigades\"}"
+                            exit 0
+                        fi
+                        front_role="secondary"
+                        front_if="`sed -n 's/^FRONT_DEV=//p' /etc/wg-quick-ns.env.${front_primary}`"
+                        shared_ip_nm="${shared_ip}/`sed -n 's/^PUBLIC_CIDR=//p' /etc/wg-quick-ns.env.${front_primary}`"
+                        shared_gw="`sed -n 's/^PUBLIC_GW=//p' /etc/wg-quick-ns.env.${front_primary}`"
+                        p_wg="`sed -n 's/^WG_PORT=//p' /etc/wg-quick-ns.env.${front_primary}`"
+                        p_oss="`sed -n 's/^OUTLINE_SS_PORT=//p' /etc/wg-quick-ns.env.${front_primary}`"
+                        for p in "${wg_port}" "${outline_ss_port}"; do
+                            [ -z "${p}" ] && continue
+                            if [ "${p}" == "80" -o "${p}" == "443" -o "${p}" == "${p_wg}" -o "${p}" == "${p_oss}" ]; then
+                                echo "{\"code\": \"162\", \"error\": \"port ${p} is already used on shared-ip\"}"
+                                exit 0
+                            fi
+                        done
+                    fi
+                    if [ -z "${front_if}" ]; then
+                        echo "{\"code\": \"138\", \"error\": \"no interface found for shared-ip\"}"
+                        exit 0
+                    fi
+                    if [ -z "${shared_gw}" -o -z "${shared_ip_nm##*/}" -o "${shared_ip_nm##*/}" == "${shared_ip_nm}" ]; then
+                        echo "{\"code\": \"163\", \"error\": \"shared-ip has no netmask or gateway in /ip_wan.txt\"}"
+                        exit 0
+                    fi
+                    ext_ip_nm="172.31.${wgcnt}.2/30"
+                    ext_gw="172.31.${wgcnt}.1"
+                    ext_if="${wgi}f1"
+                fi
+                if [ ! -z "${ext_ip_nm##*/[0-9]*}" ]; then
+                    for wa in `cat /ip_wan.txt 2>/dev/null | sed 's/\s*,\s*/ /g'`; do
+                        if [ "${wa##${ext_ip_nm}}" != "${wa}" ]; then
+                            ext_ip_nm="`echo \"${wa}\" | cut -d \| -f 1`"
+                            ext_gw="`echo \"${wa}\" | cut -d \| -f 2`"
+                            ip_wan_found="found"
+                            break
+                        fi
+                    done
+                    if [ -z "${ip_wan_found}" ]; then
+                        echo "{\"code\": \"139\", \"error\": \"mandatory parameter external-ip has no netmask\"}"
+                        exit 0
+                    fi
+                fi
+                if [ -z "${ext_gw}" ]; then
+                    echo "{\"code\": \"137\", \"error\": \"mandatory parameter external-gateway is not set\"}"
+                    exit 0
+                fi
+                [ -z "${shared_ip_nm}" ] && ext_if="`ip -4 -o a | fgrep \"${ext_ip_nm}\" | cut -d \  -f 2`"
+                if [ -z "${ext_if}" ]; then
+                    echo "{\"code\": \"138\", \"error\": \"no interface found for external-ip\"}"
+                    exit 0
+                fi
+                if [ -z "${wg_port}" -o "${wg_port}" -le 1024 -o "${wg_port}" -ge 65535 ]; then
+                    echo "{\"code\": \"150\", \"error\": \"Wireguard port is not in range 1025-65534\"}"
+                fi
+                if [ ! -z "${outline_ss_port}" ]; then
+                    if [ "${outline_ss_port}" -le 1024 -o "${outline_ss_port}" -ge 65534 ]; then
+                        echo "{\"code\": \"155\", \"error\": \"Outline Shadowsocks port is not in range 1025-65533\"}"
+                    fi
+                fi
+
+                echo "EXT_DEV=${ext_if}" > "/etc/wg-quick-ns.env.${wgi}"
+                echo "EXT_IP=${ext_ip_nm%%/[0-9]*}" >> "/etc/wg-quick-ns.env.${wgi}"
+                echo "EXT_CIDR=${ext_ip_nm##*/}" >> "/etc/wg-quick-ns.env.${wgi}"
+                echo "EXT_GW=${ext_gw}" >> "/etc/wg-quick-ns.env.${wgi}"
+                [ ! -z "${outline_ss_port}" ] && echo "OUTLINE_SS_PORT=${outline_ss_port}" >> "/etc/wg-quick-ns.env.${wgi}"
+                if [ ! -z "${shared_ip_nm}" ]; then
+                    echo "WG_PORT=${wg_port}" >> "/etc/wg-quick-ns.env.${wgi}"
+                    echo "PUBLIC_IP=${shared_ip}" >> "/etc/wg-quick-ns.env.${wgi}"
+                    echo "PUBLIC_CIDR=${shared_ip_nm##*/}" >> "/etc/wg-quick-ns.env.${wgi}"
+                    echo "PUBLIC_GW=${shared_gw}" >> "/etc/wg-quick-ns.env.${wgi}"
+                    echo "FRONT_DEV=${front_if}" >> "/etc/wg-quick-ns.env.${wgi}"
+                    echo "FRONT_ROLE=${front_role}" >> "/etc/wg-quick-ns.env.${wgi}"
+                    echo "BRIGADE_IP=${brigade_ip}" >> "/etc/wg-quick-ns.env.${wgi}"
+                fi
+
+                cp -f /etc/wireguard/wg.conf.tpl "/etc/wireguard/${wgi}.conf"
+                chmod 600 "/etc/wireguard/${wgi}.conf"
+                echo "Address = ${addrs}" | sed -e "s/,/\nAddress = /" >> "/etc/wireguard/${wgi}.conf"
+                echo "PrivateKey = ${f[0]}" >> "/etc/wireguard/${wgi}.conf"
+                sed -i "s/\${wg_port}/${wg_port}/g" "/etc/wireguard/${wgi}.conf"
+                sed -i "s/\${ext_if}/${ext_if}/g" "/etc/wireguard/${wgi}.conf"
+                sed -i "s/\${ext_ip}/${ext_ip_nm%%/[0-9]*}/g" "/etc/wireguard/${wgi}.conf"
+                int_ip_nm="`echo ${addrs} | egrep -o '[0-9]*\.[0-9]*\.[0-9]*\.[0-9]*/[0-9]*'`"
+                sed -i "s#\${int_ip_nm}#${int_ip_nm}#g" "/etc/wireguard/${wgi}.conf" # we use hashmarks cause netmask is separated by slash
+
+                echo > /etc/dnsmasq.hosts."${wgi}:5353"
+
+                mkdir -p /etc/nginx
+                echo "default 100.124.255.255:443;" > /etc/nginx."${wgi}".sni_list
+
+                if [ ! -z "${outline_ss_port}" ]; then
+                    mkdir -p /opt/outline-ss-"${wgi}"
+                    echo -e "bittorrent_filter:\n  block_duration: 60\n  udp_allowed_ports:\n    - 53\n    - 443\n  tcp_allowed_ports:\n    - 80\n    - 443\n\nkeys:" > /opt/outline-ss-"${wgi}"/outline-ss-server.config
+                fi
+
+                if [ ! -z "${xr_domain}" ]; then
+                    mkdir -p /opt/xray-"${wgi}"
+                    cp -f /etc/xray/config.json.tpl /opt/xray-"${wgi}"/config.json
+
+                    xr_prk="`echo -n "${f[0]}"| sed 's/\//_/g;s/\+/-/g;s/=*$//g'`"
+
+                    sed -i "s#\${reality_private_key}#${xr_prk}#g" /opt/xray-"${wgi}"/config.json
+                    sed -i "s/\${reality_domain}/${xr_domain%%,*}/g" /opt/xray-"${wgi}"/config.json
+                    sed -i "s/\${reality_short_id_random}/fe`openssl rand -hex 7`/g" /opt/xray-"${wgi}"/config.json
+
+                    echo -n "${xr_domain},www.google.com" | jq --rawfile b /dev/stdin \
+                        '(.inbounds[] | select(.tag == "vless_tls") | .streamSettings.realitySettings.serverNames) = ($b | split(",") | map(select(. != "")))' \
+                        /opt/xray-"${wgi}"/config.json > /opt/xray-"${wgi}"/config.json.new \
+                            && mv -f /opt/xray-"${wgi}"/config.json{.new,}
+
+                    echo "${xr_domain},www.google.com" | tr "," "\n" | xargs -I {} echo "{} 100.124.255.255:10444;" >> /etc/nginx."${wgi}".sni_list
+                fi
+
+                if [ "${front_role}" == "secondary" -a ! -z "${xr_domain}" ]; then
+                    # Reality fallback chain: the primary's xray relays every handshake it does
+                    # not authenticate to its dest, which becomes this slot's nginx; this slot's
+                    # Reality names are routed to the primary's xray.
+                    sed -i '/^XRAY_DEST=/d' /etc/wg-quick-ns.env.${front_primary}
+                    echo "XRAY_DEST=172.31.${wgcnt}.2" >> /etc/wg-quick-ns.env.${front_primary}
+                    for name in `echo "${xr_domain},www.google.com" | tr "," " "`; do
+                        awk -v n="${name}" '$1 == n {f = 1} END {exit !f}' /etc/nginx.${front_primary}.sni_list \
+                            || echo "${name} 100.124.255.255:10444; # wg-front:${wgi}" >> /etc/nginx.${front_primary}.sni_list
+                    done
+                fi
+
+                systemctl start wg-quick-ns@"${wgi}"
+
+                ec=$?
+                if [ $ec -eq 0 ]; then
+                    systemctl enable wg-quick-ns@"${wgi}"
+                    if [ "${front_role}" == "secondary" -a ! -z "${xr_domain}" ]; then
+                        systemctl restart xray-ns@"${front_primary}"
+                        systemctl reload nginx-ns@"${front_primary}"
+                    fi
+                fi
+                echo "{\"code\": \"${ec}\"}"
+        ;;
+        "/?wg_del" )
+                if [ -z "${f[0]}" ]; then
+                    echo "{\"code\": \"130\", \"error\": \"Wireguard interface private key is not defined\"}"
+                    exit 0
+                elif [ "$1" != "maintenance" ]; then
+                    f[0]=`ud_b64 "${f[0]}"`
+                    nacl_d "${f[0]}" "Wireguard interface private key" 32 32
+                    f[0]="${nacl_d_ret}"
+                fi
+                if [ ! -z "${f[0]}" ]; then
+                    for ns in `ip netns list | cut -d \  -f 1`; do
+                        wgi="`ip netns exec \"${ns}\" wg show all public-key | fgrep $(echo ${f[0]} | wg pubkey) | cut -d $'\t' -f 1`"
+                        if [ ! -z "${wgi}" ]; then
+                            break
+                        fi
+                    done
+                fi
+                if [ -z "${wgi}" ]; then
+                    echo "{\"code\": \"128\", \"error\": \"no interface found for supplied private key\"}"
+                    exit 0
+                fi
+                # one-xray: take the brigade out of a shared xray while its files still exist, so
+                # the neighbour keeps a working xray of its own (slot-one-xray)
+                [ -x /usr/local/sbin/slot-one-xray ] && /usr/local/sbin/slot-one-xray leave "${wgi}" >/dev/null 2>&1
+                ccv6="`ip netns exec \"ns${wgi}\" ip -6 -o a | egrep ' wg[0-9]*veth1 ' | fgrep ' global ' | cut -d \  -f 7 | cut -d \/ -f 1`"
+                if [ ! -z "${ccv6}" ]; then
+                    ip6tables-save | fgrep " ${ccv6}/" | sed "s/^-A /-D /" | sed "s/-D PREROUTING/-t nat -D PREROUTING/" | sed "s/-D POSTROUTING/-t nat -D POSTROUTING/" | xargs -I {} /bin/bash -c "ip6tables {}"
+                fi
+                ext_if="`ip -n \"ns${wgi}\" -4 r get 1.1.1.1 | head -1 | cut -d \  -f 5`"
+                front_dev="`sed -n 's/^FRONT_DEV=//p' /etc/wg-quick-ns.env.${wgi} 2>/dev/null`"
+                front_role="`sed -n 's/^FRONT_ROLE=//p' /etc/wg-quick-ns.env.${wgi} 2>/dev/null`"
+                shared_ip="`sed -n 's/^PUBLIC_IP=//p' /etc/wg-quick-ns.env.${wgi} 2>/dev/null`"
+
+                systemctl status wg-quick-ns@"${wgi}" >/dev/null
+
+                ec=$?
+                if [ ${ec} -eq 0 ]; then
+                    systemctl stop wg-quick-ns@"${wgi}"
+                    systemctl disable wg-quick-ns@"${wgi}"
+                    rm -f /etc/wireguard/"${wgi}".{conf,replay} 2>/dev/null
+                    rm -f /etc/dnsmasq.hosts."${wgi}:5353" 2>/dev/null
+                    rm -f /etc/dnsmasq.hosts."${wgi}:5354" 2>/dev/null
+                    rm -f /etc/dnsmasq.hosts."${wgi}:5355" 2>/dev/null
+
+                    rm -f /etc/ipsec.secrets."${wgi}" /etc/ipsec.conf."${wgi}" /etc/accel-ppp.chap-secrets."${wgi}" /etc/accel-ppp.conf."${wgi}" 2>/dev/null
+                    rm -f "/etc/wg-quick-ns.env.${wgi}" 2>/dev/null
+
+                    rm -rf /opt/cloak-"${wgi}" 2>/dev/null
+
+                    rm -rf /opt/openvpn-"${wgi}" 2>/dev/null
+
+                    rm -rf /opt/outline-ss-"${wgi}" 2>/dev/null
+
+                    rm -rf /opt/xray-"${wgi}" 2>/dev/null
+
+                    rm -f /etc/nginx."${wgi}".sni_list 2>/dev/null
+
+                    if [ ! -z "${front_dev}" ]; then
+                        # Shared address: the NIC belongs to the front namespace, not to this
+                        # slot (the unit's detach already removed this slot's rules). Hand the
+                        # public side over to the brigade that stays.
+                        other="`fgrep -lx \"PUBLIC_IP=${shared_ip}\" /etc/wg-quick-ns.env.wg* 2>/dev/null | sed 's#^.*/wg-quick-ns.env.##' | head -1`"
+                        if [ ! -z "${other}" -a "${front_role}" == "primary" ]; then
+                            sed -i 's/^FRONT_ROLE=.*/FRONT_ROLE=primary/' /etc/wg-quick-ns.env.${other}
+                            /wg-front.sh promote "${other}"
+                        elif [ ! -z "${other}" ]; then
+                            sed -i '/^XRAY_DEST=/d' /etc/wg-quick-ns.env.${other}
+                            sed -i "/# wg-front:${wgi}\$/d" /etc/nginx.${other}.sni_list 2>/dev/null
+                            systemctl restart xray-ns@"${other}"
+                            systemctl reload nginx-ns@"${other}"
+                        fi
+                        echo "{\"code\": \"${ec}\"}"
+                        exit 0
+                    fi
+                    # A NIC comes back only when the last process of the deleted namespace is
+                    # gone; 161 s was measured on kvm-ep-31 (2026-10-24). 60 s gave code 146,
+                    # which the control side treats as a failed deletion.
+                    i=0
+                    while [ -z "`ip -4 -o a | fgrep \" ${ext_if} \"`" ]; do
+                        sleep 0.1
+                        if [ $i -ge 1800 ]; then
+                            echo "{\"code\": \"146\", \"error\": \"interface did not come back to system namespace\"}"
+                            exit 0
+                        elif [ $i -eq 300 ]; then
+                            ps ax | grep "${wgi}[^0-9]" | grep -v grep | awk '{print $1}' | xargs kill -9 2>/dev/null
+                        fi
+                        i=$((i+1))
+                    done
+                fi
+                echo "{\"code\": \"${ec}\"}"
+        ;;
+        "/?wg_block" | "/?wg_unblock" )
+                if [ -z "${f[0]}" ]; then
+                    echo "{\"code\": \"142\", \"error\": \"Wireguard interface public key is not defined\"}"
+                    exit 0
+                else
+                    f[0]=`ud_b64 "${f[0]}"`
+                fi
+                if [ ! -z "${f[0]}" ]; then
+                    for ns in `ip netns list | cut -d \  -f 1`; do
+                        wgi="`ip netns exec \"${ns}\" wg show all public-key | fgrep "${f[0]}" | cut -d $'\t' -f 1`"
+                        if [ ! -z "${wgi}" ]; then
+                            break
+                        fi
+                    done
+                fi
+                if [ -z "${wgi}" ]; then
+                    echo "{\"code\": \"143\", \"error\": \"no interface found for supplied public key\"}"
+                    exit 0
+                fi
+                ext_if="`ip -n \"ns${wgi}\" -4 r get 1.1.1.1 | head -1 | cut -d \  -f 5`"
+                if [ ! -z "${ext_if}" ]; then
+                    if [ "${t}" == "/?wg_block" ]; then
+                        ip netns exec "ns${wgi}" iptables -I FORWARD 1 -o "${ext_if}" -j DROP
+                        ip netns exec "ns${wgi}" ip6tables -I FORWARD 1 -o "${ext_if}" -j DROP
+                    else
+                        true; while [ $? -eq 0 ]; do
+                            ip netns exec "ns${wgi}" iptables -D FORWARD -o "${ext_if}" -j DROP 2>/dev/null
+                        done
+                        true; while [ $? -eq 0 ]; do
+                            ip netns exec "ns${wgi}" ip6tables -D FORWARD -o "${ext_if}" -j DROP 2>/dev/null
+                        done
+                    fi
+                fi
+                replay_log "${t}" "${f[0]}" "${wgi}" "${b}"
+                echo "{\"code\": \"0\"}"
+        ;;
+        * )
+                echo "{\"code\": \"127\", \"error\": \"unimplemented\"}"
+        ;;
+esac

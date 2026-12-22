@@ -1,0 +1,71 @@
+#!/bin/sh
+# vg-identity-links - persistent fdcc control links for virtual brigade identities
+# (two brigades per IPv4; Oleg-two-brigades-per-ip.md, sections 2 and 11).
+#
+# The control node addresses every brigade by fdcc:<hex of its IPv4>::/126 on the pair's
+# control link: ::2 on the control container, ::3 on the endpoint container. The VM build
+# creates these links for the public addresses only. A brigade on a second seat has a
+# virtual identity (from 198.18.0.0/15) that is on no NIC, so its link is added here, at
+# every boot, before the brigade slots start.
+#
+#   vg-identity-links start | stop | status
+#
+# /etc/vg-identity-links (sourced):
+#   DEV=ctrl0                 control-link interface (ctrl0 on incus, ens4 on KVM)
+#   SUFFIX=2                  2 on the control container, 3 on the endpoint container
+#   IDS="198.18.1.2 ..."      the identities served by this pair
+
+set -u
+
+CONF=${CONF:-/etc/vg-identity-links}
+[ -r "$CONF" ] || { echo "vg-identity-links: no $CONF" >&2; exit 1; }
+. "$CONF"
+: "${DEV:?DEV not set in $CONF}" "${SUFFIX:?SUFFIX not set in $CONF}" "${IDS:?IDS not set in $CONF}"
+case "$SUFFIX" in 2|3) ;; *) echo "vg-identity-links: SUFFIX must be 2 or 3" >&2; exit 1 ;; esac
+
+# a.b.c.d -> fdcc:<ab>:<cd>::<suffix>/126 in the form `ip` prints (no leading zeros).
+# A host part of 0 or 255 is refused: wg-mng.sh cannot derive x.y.0.0 correctly.
+link_of() {
+	echo "$1" | awk -F. -v s="$SUFFIX" '
+		NF == 4 && $4 > 0 && $4 < 255 && $1 <= 255 && $2 <= 255 && $3 <= 255 {
+			printf "fdcc:%x:%x::%s/126\n", $1 * 256 + $2, $3 * 256 + $4, s
+		}'
+}
+
+cmd="${1:-}"
+case "$cmd" in start|stop|status) ;; *) echo "usage: $0 start|stop|status" >&2; exit 1 ;; esac
+
+# networkd brings the control link up; do not race it at boot
+i=0
+while ! ip link show dev "$DEV" >/dev/null 2>&1; do
+	i=$((i + 1))
+	[ $i -gt 30 ] && { echo "vg-identity-links: $DEV not present after 30 s" >&2; exit 1; }
+	sleep 1
+done
+
+rc=0
+for id in $IDS; do
+	a=$(link_of "$id")
+	if [ -z "$a" ]; then
+		echo "vg-identity-links: skipping invalid identity $id" >&2
+		rc=1
+		continue
+	fi
+	case "$cmd" in
+	start)
+		ip -6 addr replace "$a" dev "$DEV" nodad || rc=1
+		;;
+	stop)
+		ip -6 addr del "$a" dev "$DEV" 2>/dev/null
+		;;
+	status)
+		if ip -6 -o addr show dev "$DEV" | grep -q " ${a} "; then
+			echo "  up    $id  $a"
+		else
+			echo "  DOWN  $id  $a"
+			rc=1
+		fi
+		;;
+	esac
+done
+exit $rc

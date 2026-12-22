@@ -8,6 +8,29 @@ PAIRS_SCHEMA=${PAIRS_SCHEMA:-"pairs"}
 BRIGADES_SCHEMA=${BRIGADES_SCHEMA:-"brigades"}
 STATS_SCHEMA=${STATS_SCHEMA:-"stats"}
 
+# An address the reachability monitor saw blocked within this many days, and
+# has not seen answering since, is not handed out. A brigade deleted from a
+# blocked address frees that address with its block still on it, and the
+# monitor cannot see a block on an empty slot -- so to every slot query it
+# looks clean. On 2026-09-29, 393 of the 946 slots migration could use were in
+# that state. 0 disables the check.
+LANDMINE_DAYS=${LANDMINE_DAYS:-"30"}
+
+# The predicate, or nothing when the monitor's table is absent or the check is
+# off. Assumes the slot alias is "s".
+landmine_sql () {
+        if [ "${LANDMINE_DAYS}" -eq 0 ]; then
+                return 0
+        fi
+
+        if [ "$(psql -d "${DBNAME}" -q -t -A \
+                -c "SELECT to_regclass('${STATS_SCHEMA}.endpoint_reachability') IS NOT NULL;" 2>/dev/null)" != "t" ]; then
+                return 0
+        fi
+
+        printf '%s' "AND NOT EXISTS (SELECT 1 FROM ${STATS_SCHEMA}.endpoint_reachability e WHERE e.endpoint_ipv4 = s.endpoint_ipv4 AND e.verdict = 'blocked_ru' AND e.observed_on > (now() AT TIME ZONE 'UTC')::date - ${LANDMINE_DAYS} AND NOT EXISTS (SELECT 1 FROM ${STATS_SCHEMA}.endpoint_reachability e2 WHERE e2.endpoint_ipv4 = e.endpoint_ipv4 AND e2.verdict IN ('ok', 'partial') AND e2.observed_on > e.observed_on))"
+}
+
 
 printdef () {
         msg="$1"
@@ -167,11 +190,16 @@ create () {
                 echo "Generate configuration: true" >&2
         fi
 
+        LANDMINE_SQL="$(landmine_sql)"
+        if [ -n "${LANDMINE_SQL}" ]; then
+                echo "Skipping addresses seen blocked in the last ${LANDMINE_DAYS} days" >&2
+        fi
 
         test=$(psql -d "${DBNAME}" -q -t -A \
                 --set brigades_schema="${BRIGADES_SCHEMA}" \
                 --set control_network="${CONTROL_NETWORK}" \
                 --set endpoint_network="${ENDPOINT_NETWORK}" \
+                --set landmine_sql="${LANDMINE_SQL}" \
                 --set ON_ERROR_STOP=yes  <<EOF
 SELECT 
         COUNT(*)
@@ -182,6 +210,7 @@ WHERE
         s.domain_name IS NULL
         AND s.control_ip <<= :'control_network'
         AND s.endpoint_ipv4 <<= :'endpoint_network'
+        :landmine_sql
 EOF
 )
 
@@ -211,6 +240,7 @@ EOF
                 --set reservation_uuid="${reservation_uuid}" \
                 --set control_network="${CONTROL_NETWORK}" \
                 --set endpoint_network="${ENDPOINT_NETWORK}" \
+                --set landmine_sql="${LANDMINE_SQL}" \
                 --set number="${NUMBER}" \
                 --set ON_ERROR_STOP=yes  <<EOF
 BEGIN;
@@ -226,6 +256,7 @@ WHERE
         s.domain_name IS NULL
         AND s.control_ip <<= :'control_network'
         AND s.endpoint_ipv4 <<= :'endpoint_network'
+        :landmine_sql
 ORDER BY
         p.free_slots_count DESC
 LIMIT :'number';

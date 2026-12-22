@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily off-host backup of every brigade on every server (backup-all.sh, newest 7 per server)
+
+[Service]
+Type=oneshot
+User=vgadmin
+Environment=KEEP=7
+TimeoutStartSec=12h
+ExecStart=/home/vgadmin/backup-all.sh

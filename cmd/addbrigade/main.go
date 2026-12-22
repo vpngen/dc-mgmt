@@ -129,6 +129,10 @@ type envOpts struct {
 	delegationCheckEnv
 	vpnCfgs
 	vipInets []netip.Prefix
+	// Endpoint networks creation must never place a brigade on, from
+	// NOT_ENDPOINT_NETWORKS. Lets a range be active for migrations while
+	// closed to new brigades, which pairs.is_active alone cannot express.
+	notEnets []netip.Prefix
 	Zone     string
 }
 
@@ -194,6 +198,10 @@ func main() {
 	if !opts.vip {
 		opts.notInternalNets = append(opts.notInternalNets, env.vipInets...)
 	}
+
+	// Applies to VIP creation too: a migration-only range is closed to every
+	// new brigade, and a VIP range is declared separately via VIP_INTERNAL_NETWORKS.
+	opts.notExternalNets = append(opts.notExternalNets, env.notEnets...)
 
 	if len(opts.internalNets) > 0 {
 		fmt.Fprintf(os.Stderr, "%s: IN INTERNAL NETS: %v\n", LogTag, opts.internalNets)
@@ -366,7 +374,23 @@ func createBrigade(
 		AND ( coalesce(cardinality($2::cidr[]), 0) = 0 OR NOT (s.control_ip <<= ANY($2::cidr[])) )
 		AND ( coalesce(cardinality($3::cidr[]), 0) = 0 OR      s.endpoint_ipv4 <<= ANY($3::cidr[]) )
 		AND ( coalesce(cardinality($4::cidr[]), 0) = 0 OR NOT (s.endpoint_ipv4 <<= ANY($4::cidr[])) )
-	ORDER BY 
+		-- Not an address the reachability monitor saw blocked in the last 30
+		-- days with nothing answering since. A brigade deleted from a blocked
+		-- address frees it with the block still on, and an empty slot cannot
+		-- be probed, so it looks clean here. Placing a new brigade on it gives
+		-- a brigade that is blocked from its first minute (2026-09-29: 393 of
+		-- 946 free slots). Same rule as create_reservation.sh (LANDMINE_DAYS).
+		AND NOT EXISTS (
+			SELECT 1 FROM stats.endpoint_reachability e
+			WHERE e.endpoint_ipv4 = s.endpoint_ipv4
+			  AND e.verdict = 'blocked_ru'
+			  AND e.observed_on > (now() AT TIME ZONE 'UTC')::date - 30
+			  AND NOT EXISTS (
+				SELECT 1 FROM stats.endpoint_reachability e2
+				WHERE e2.endpoint_ipv4 = e.endpoint_ipv4
+				  AND e2.verdict IN ('ok', 'partial')
+				  AND e2.observed_on > e.observed_on ) )
+	ORDER BY
 		ap.free_slots_count DESC,
 		s.domain_name NULLS LAST
 	LIMIT 1
@@ -1132,6 +1156,20 @@ func readConfigs(mock bool) (string, *envOpts, error) {
 		}
 
 		env.vipInets = append(env.vipInets, prefix)
+	}
+
+	for n := range strings.SplitSeq(os.Getenv("NOT_ENDPOINT_NETWORKS"), ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+
+		prefix, err := netip.ParsePrefix(n)
+		if err != nil {
+			return "", nil, fmt.Errorf("not endpoint net parse: %s: %w", n, err)
+		}
+
+		env.notEnets = append(env.notEnets, prefix)
 	}
 
 	return sshKeyFilename, env, nil

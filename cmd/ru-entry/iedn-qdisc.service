@@ -1,0 +1,12 @@
+[Unit]
+Description=IEDN root qdisc fq on ens3 (UFO image: ens3 is up before sysctl, keeps fq_codel)
+After=network-online.target systemd-sysctl.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/tc qdisc replace dev ens3 root fq
+
+[Install]
+WantedBy=multi-user.target

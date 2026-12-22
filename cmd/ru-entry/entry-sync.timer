@@ -1,0 +1,10 @@
+[Unit]
+Description=RU entry guard every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=false
+
+[Install]
+WantedBy=timers.target

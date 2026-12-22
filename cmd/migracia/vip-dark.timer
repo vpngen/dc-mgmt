@@ -1,0 +1,9 @@
+[Unit]
+Description=vip-park-dark.sh every 2 minutes from 14:00 to 23:58 UTC (after the daily ingest), one address per run
+
+[Timer]
+OnCalendar=*-*-* 14..23:00/2:00 UTC
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

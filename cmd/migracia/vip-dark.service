@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily monitor check of ONE dark parked VIP copy, closed again while still blocked, verdict into stats.endpoint_reachability (vip-park-dark.sh)
+After=network-online.target
+# stop: touch /home/vgadmin/vip-dark.STOP (the script also creates it on any error)
+
+[Service]
+Type=oneshot
+User=vgadmin
+Group=vgadmin
+ExecStart=/bin/sh /home/vgadmin/vip-park-dark.sh -y -max 1
+TimeoutStartSec=110s

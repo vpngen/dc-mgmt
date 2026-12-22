@@ -247,6 +247,24 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: dc-mgmt/cmd/check-dead-slots.sh
+  dst: /opt/vg-dc-admin/check-dead-slots.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/check-xray-slots.sh
+  dst: /opt/vg-dc-admin/check-xray-slots.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/diag-vless-slot.sh
+  dst: /opt/vg-dc-admin/diag-vless-slot.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
 - src: bin/reset
   dst: /opt/vg-dc-admin/reset
   file_info:
@@ -424,6 +442,18 @@ contents:
     group: root
 - src: dc-mgmt/systemd/vg-dc-endpoints-feed.service
   dst: /etc/systemd/system/vg-dc-endpoints-feed.service
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: dc-mgmt/systemd/vg-dc-migr-rotate.timer
+  dst: /etc/systemd/system/vg-dc-migr-rotate.timer
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: dc-mgmt/systemd/vg-dc-migr-rotate.service
+  dst: /etc/systemd/system/vg-dc-migr-rotate.service
   file_info:
     mode: 0644
     owner: root
@@ -748,6 +778,12 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: dc-mgmt/cmd/defragnet-massive/05-migr-defragnet-massive-run.sh
+  dst: /home/vgmigr/05-migr-defragnet-massive-run.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
 - src: dc-mgmt/cmd/migracia/01-migr-one-propagade.sh
   dst: /home/vgmigr/01-migr-one-propagade.sh
   file_info:
@@ -768,6 +804,12 @@ contents:
     group: root
 - src: dc-mgmt/cmd/migracia/migr-one-blocked.sh
   dst: /home/vgmigr/migr-one-blocked.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/migracia/migr-rotate.sh
+  dst: /home/vgmigr/migr-rotate.sh
   file_info:
     mode: 0005
     owner: root

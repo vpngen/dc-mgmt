@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily off-host backup of every brigade on server 10.30.%i (backup-server.sh)
+
+[Service]
+Type=oneshot
+User=vgadmin
+Environment=KEEP=7
+ExecStart=/home/vgadmin/backup-server.sh %i

@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily pg_dump of vgrealm, newest 7 kept (backup-db.sh)
+
+[Service]
+Type=oneshot
+User=postgres
+Environment=KEEP=7
+ExecStart=/usr/local/sbin/vg-backup-db.sh

@@ -1,0 +1,23 @@
+--- Oleg-shared-ip-patches/after-0002/wg-mng.sh	2026-10-26 14:37:58
++++ cmd/one-xray/wg-mng.sh	2026-12-09 21:19:36
+@@ -467,6 +467,10 @@
+                     echo "{\"code\": \"$?\"}"
+                 else
+                     # INFO: use new statistics executable and exit
++                    # one-xray: a brigade served by a shared xray (its own or its neighbour's) gets
++                    # the shared process's counters, cut down to its own peers. Prints nothing and
++                    # fails for any other slot, which then takes the usual path below.
++                    [ -x "/stats" -a -x /usr/local/sbin/slot-one-xray ] && /usr/local/sbin/slot-one-xray stat "${wgi}" && exit 0
+                     [ -x "/stats" ] && /stats -wgi "${wgi}" && exit 0
+ 
+                     outline_ss_port="`fgrep OUTLINE_SS_PORT /etc/wg-quick-ns.env.${wgi} | cut -d \= -f 2`"
+@@ -792,6 +796,9 @@
+                     echo "{\"code\": \"128\", \"error\": \"no interface found for supplied private key\"}"
+                     exit 0
+                 fi
++                # one-xray: take the brigade out of a shared xray while its files still exist, so
++                # the neighbour keeps a working xray of its own (slot-one-xray)
++                [ -x /usr/local/sbin/slot-one-xray ] && /usr/local/sbin/slot-one-xray leave "${wgi}" >/dev/null 2>&1
+                 ccv6="`ip netns exec \"ns${wgi}\" ip -6 -o a | egrep ' wg[0-9]*veth1 ' | fgrep ' global ' | cut -d \  -f 7 | cut -d \/ -f 1`"
+                 if [ ! -z "${ccv6}" ]; then
+                     ip6tables-save | fgrep " ${ccv6}/" | sed "s/^-A /-D /" | sed "s/-D PREROUTING/-t nat -D PREROUTING/" | sed "s/-D POSTROUTING/-t nat -D POSTROUTING/" | xargs -I {} /bin/bash -c "ip6tables {}"

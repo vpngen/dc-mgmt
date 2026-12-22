@@ -131,7 +131,9 @@ cfgpair () {
 
         echo "    ssh host key: ${ssh_ed25519_pubkey}"
 
-        CMD="cat /etc/vg-router.json"
+        # The file holds only the router's public key, but an image may ship it
+        # 0600 (incus images, 2026-10-19); read it through sudo when plain cat fails.
+        CMD="cat /etc/vg-router.json 2>/dev/null || sudo -n cat /etc/vg-router.json"
         router_nacl_pubkey=$(ssh -o IdentitiesOnly=yes -o IdentityFile="${SSH_KEY}" -o StrictHostKeyChecking=no -T "${USERNAME}"@"${control_ip}" "${CMD}")
         rc=$?
         if [ $rc -ne 0 ]; then

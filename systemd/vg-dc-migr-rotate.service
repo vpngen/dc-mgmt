@@ -1,0 +1,20 @@
+[Unit]
+Description=Rotation every 2h: reclaim freed slots, then migrate blocked brigades by users
+Wants=vg-dc-migr-rotate.timer
+
+[Service]
+Type=oneshot
+User=vgmigr
+Group=vgmigr
+Environment=HOME=/home/vgmigr
+WorkingDirectory=/home/vgmigr
+ExecStart=/home/vgmigr/migr-rotate.sh
+# 3 = another instance holds the lock; the timer fires every two hours and a
+# long run simply skips the next slot. Not a failure.
+SuccessExitStatus=3
+# 40 migrations at 1-2 min each plus reclaim; a stuck run must not hold the
+# lock into the next day.
+TimeoutStartSec=3h
+
+[Install]
+WantedBy=multi-user.target

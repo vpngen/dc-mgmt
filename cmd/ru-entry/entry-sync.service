@@ -1,0 +1,9 @@
+[Unit]
+Description=RU entry guard: map check + demuxer key refresh (dc-mgmt cmd/ru-entry/entry-sync.sh)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /root/ru-portmap/entry-sync.sh sync
+Nice=10
+TimeoutStartSec=25min

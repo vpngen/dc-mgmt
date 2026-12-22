@@ -1,0 +1,11 @@
+[Unit]
+Description=Move ONE blocked VIP brigade onto server 5 (vip-batch-move.sh, cap per /24 per day)
+After=network-online.target
+# stop: touch /home/vgadmin/vip-batch.STOP (the script also creates it on any error)
+
+[Service]
+Type=oneshot
+User=vgadmin
+Group=vgadmin
+ExecStart=/bin/sh /home/vgadmin/vip-batch-move.sh -list /home/vgadmin/vip-rotate.list -y -max 1
+TimeoutStartSec=9min

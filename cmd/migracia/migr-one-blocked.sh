@@ -13,6 +13,7 @@
 #   ./migr-one-blocked.sh api.example.org
 #   ./migr-one-blocked.sh 192.0.2.10 -n
 #   ./migr-one-blocked.sh crm.example.org -vip -attempts 3
+#   ./migr-one-blocked.sh crm.example.org -net 192.0.2.0/24,198.51.100.7/32
 #
 # WHAT IT DELIBERATELY DOES NOT DO
 #
@@ -42,6 +43,12 @@ fi
 MONITOR_URL=${MONITOR_URL:-""}
 MONITOR_TIMEOUT=${MONITOR_TIMEOUT:-"30"}
 MONITOR_TRIES=${MONITOR_TRIES:-"3"}
+# After a move, a first blocked_ru is re-asked once after this many seconds
+# before it counts. A check seconds after the switch can fail before DNS and
+# the new instance settle, and at night few vantage points answer (0/4): on
+# 2026-09-30 21 brigades were declared "still blocked" and every one was
+# reachable by morning -- each had cost a second slot on attempt 2. 0 disables.
+POST_RECHECK_WAIT=${POST_RECHECK_WAIT:-"90"}
 DBNAME=${DBNAME:-"vgrealm"}
 PROPAGADE=${PROPAGADE:-"${SELFDIR}/01-migr-one-propagade-x.sh"}
 RESERVATION_TOOL=${RESERVATION_TOOL:-"/opt/vg-dc-snaps/create_reservation.sh"}
@@ -64,6 +71,7 @@ FORCE=""
 ASSUME_YES=""
 CTRL_OVERRIDE=""
 EXCEPT_NETS=""
+PREFER_NETS=""
 CLEANUP=""
 TARGET=""
 
@@ -76,13 +84,21 @@ Usage: migr-one-blocked.sh <domain|ip> [options]
                     blocked (default 2). 0 means check and report only.
   -mnt MIN          keydesk maintenance window in minutes (default 15)
   -ctrl CIDR        force the first target pair, e.g. 10.30.38.10/32
+  -net LIST         prefer landing on these ENDPOINT networks, comma
+                    separated, e.g. -net 192.0.2.0/24,198.51.100.7/32.
+                    A preference, not a filter: a pair with a free slot in
+                    one of them is chosen first, and the reservation is
+                    pinned to that network; when none has a free slot the
+                    run carries on with the normal fleet-wide choice.
   -cleanup          after a successful move, destroy the parked instance on
                     the OLD address and free its slot, instead of leaving it
                     as a probe. Only sensible when the address was not
                     blocked -- a parked instance on a blocked address is what
                     lets the monitor tell us when the ban lifts.
-  -min-free N       stop when the fleet has N or fewer free slots left
-                    (default 100, 0 disables). Exits 7 without migrating.
+  -min-free N       stop when N or fewer free slots are left for newly
+                    created brigades: on active pairs, outside the VIP
+                    control networks (default 100, 0 disables). Exits 7
+                    without migrating.
   -except LIST      never migrate onto these control networks, comma
                     separated, e.g. -except 10.30.17.0/24,10.30.22.0/24
                     (applies to the CONTROL address of the target pair, not
@@ -113,6 +129,7 @@ while [ $# -gt 0 ]; do
 		-mnt)          MNT_MIN="$2";      shift 2 ;;
 		-ctrl)         CTRL_OVERRIDE="$2"; shift 2 ;;
 		-except)       EXCEPT_NETS="$2";   shift 2 ;;
+		-net)          PREFER_NETS="$2";   shift 2 ;;
 		-min-free)     MIN_FREE_SLOTS="$2"; shift 2 ;;
 		-cleanup)      CLEANUP="x";        shift ;;
 		-*)            die "unknown option: $1" ;;
@@ -280,22 +297,52 @@ pick_pair () {
 FROM (
 	SELECT s.control_ip,
 	       count(*) AS free_slots,
-	       bool_or(${VIP_EXPR}) AS is_vip
+	       bool_or(${VIP_EXPR}) AS is_vip,
+	       bool_or(${PREFER_SQL}) AS preferred
 	FROM brigades.slots s
 	JOIN brigades.active_pairs p ON s.pair_id = p.pair_id
-	WHERE s.domain_name IS NULL ${_notin} ${_nonet} ${EXCEPT_SQL}
+	WHERE s.domain_name IS NULL ${_notin} ${_nonet} ${EXCEPT_SQL} ${LANDMINE_SQL}
 	GROUP BY s.control_ip
 ) c
-ORDER BY ${_order} ASC, ${_load}, c.control_ip ASC
+ORDER BY CASE WHEN c.preferred THEN 0 ELSE 1 END ASC,
+         ${_order} ASC, ${_load}, c.control_ip ASC
 LIMIT 1;"
 
 		return
 	fi
 
-	# Three signals, in order of how much they cost us to get wrong:
-	#   blocked in the /24  - lands the brigade straight back behind the ban
-	#   unhealthy addresses - the node cannot serve what it already has
-	#   load                - only breaks ties between equally good pairs
+	# This ordering has been changed four times in one week. The history,
+	# so the next change is made on evidence and not on the last incident:
+	#
+	#   blocked-in-/24 first (original). Demoted on 2026-09-25 because it
+	#   offered a pair with 2 free slots while 1,600 sat free. In hindsight
+	#   that pick was right: the range was clean, and 2 free is 2 free.
+	#
+	#   load first (09-25..09-28). Blocking is per-address in a lightly hit
+	#   range (09-21: one endpoint dark, 9 of 16 neighbours still serving),
+	#   so history was demoted to a tiebreak. Picked 1-free pairs; harmless.
+	#
+	#   WHERE blocked < BADNET_MIN_BLOCKED (09-28). With ~2,200 blocked
+	#   brigades almost every non-VIP /24 is over the line; the filter
+	#   emptied the list and "VIP last" became "VIP only": eighteen ordinary
+	#   brigades on the VIP range in one run. NEVER a WHERE.
+	#
+	#   tier at BADNET_MIN_BLOCKED, then load (09-29 morning). Treated 10
+	#   blocked and 133 blocked as equals, then spread by free slots: sent a
+	#   brigade into a /24 with 133 of 253 blocked and the new address was
+	#   blocked_ru 0/8 on arrival. A half-blocked range is being swept; a
+	#   fresh address there does not survive contact. Per-address blocking
+	#   is true only while the range is lightly hit.
+	#
+	# So: VIP last is the one rule that must hold whatever else is true;
+	# then the LEAST blocked range, because that is where a new address
+	# lives; then spread; then the node's own bad addresses as a tiebreak.
+	# Clean ranges are the newest and fullest -- that is not a trap, that is
+	# where the capacity that works actually is.
+	#   VIP last            - never place an ordinary brigade on a VIP pair
+	#   blocked in the /24  - fewest first; the new address must come up clean
+	#   load                - spread among equally clean ranges
+	#   unhealthy addresses - breaks the ties that remain
 	# no_listener is NOT unhealthy: a free slot has nothing listening by
 	# definition, and counting it would penalise every pair with capacity.
 	psql_q "WITH latest AS (
@@ -318,10 +365,11 @@ LIMIT 1;"
 	SELECT s.control_ip,
 	       network(set_masklen(s.endpoint_ipv4,24)) AS net,
 	       count(*) AS free_slots,
-	       bool_or(${VIP_EXPR}) AS is_vip
+	       bool_or(${VIP_EXPR}) AS is_vip,
+	       bool_or(${PREFER_SQL}) AS preferred
 	FROM brigades.slots s
 	JOIN brigades.active_pairs p ON s.pair_id = p.pair_id
-	WHERE s.domain_name IS NULL ${_notin} ${_nonet} ${EXCEPT_SQL}
+	WHERE s.domain_name IS NULL ${_notin} ${_nonet} ${EXCEPT_SQL} ${LANDMINE_SQL}
 	GROUP BY 1, 2
 )
 SELECT host(c.control_ip), c.free_slots,
@@ -329,9 +377,46 @@ SELECT host(c.control_ip), c.free_slots,
 FROM cand c
 LEFT JOIN netblocked n ON c.net = n.net
 LEFT JOIN pairhealth h ON h.control_ip = c.control_ip
-ORDER BY ${_order} ASC, coalesce(n.blocked,0) ASC, coalesce(h.bad,0) ASC,
-         ${_load}, c.control_ip ASC
+ORDER BY CASE WHEN c.preferred THEN 0 ELSE 1 END ASC,
+         ${_order} ASC,
+         coalesce(n.blocked,0) ASC,
+         ${_load}, coalesce(h.bad,0) ASC,
+         c.control_ip ASC
 LIMIT 1;"
+}
+
+# -net: the first preferred endpoint network that still has a free slot on
+# the chosen pair, so the reservation can be pinned to it. Empty when -net was
+# not given or none of its ranges has a slot there -- the pair then keeps
+# whatever address create_reservation.sh picks, exactly as without -net.
+pick_target_net () {
+	[ -n "${PREFER_NETS}" ] || return 0
+
+	_saved_ifs="${IFS}"
+	IFS=','
+	for _pn in ${PREFER_NETS}; do
+		IFS="${_saved_ifs}"
+		_pn="$(echo "${_pn}" | tr -d ' ')"
+		[ -n "${_pn}" ] || { IFS=','; continue; }
+
+		_c="$(psql_q "SELECT count(*)
+FROM brigades.slots s
+JOIN brigades.active_pairs p ON s.pair_id = p.pair_id
+WHERE s.control_ip = '$1'::inet
+  AND s.domain_name IS NULL
+  AND s.endpoint_ipv4 <<= '${_pn}'::inet ${LANDMINE_SQL};")"
+
+		case "${_c}" in
+			''|*[!0-9]*) _c="0" ;;
+		esac
+
+		if [ "${_c}" -gt 0 ]; then
+			echo "${_pn}"
+			return 0
+		fi
+		IFS=','
+	done
+	IFS="${_saved_ifs}"
 }
 
 journal () {
@@ -345,6 +430,22 @@ journal () {
 VIP_INTERNAL_NETWORKS=${VIP_INTERNAL_NETWORKS:-"10.30.33.0/24,10.30.53.0/24"}
 
 VIP_EXPR="$(build_vip_expr)"
+
+# Landmines: free addresses the monitor saw blocked within LANDMINE_DAYS and
+# has not seen answering since. A brigade deleted from a blocked address frees
+# it with the block still on, and an empty slot cannot be probed, so it looks
+# clean to every slot query. 393 of 946 migration-usable slots on 2026-09-29.
+# create_reservation.sh applies the same rule at reservation time; this copy
+# keeps pick_pair's free-slot counts honest so the pair chosen actually has a
+# usable address. 0 disables.
+LANDMINE_DAYS=${LANDMINE_DAYS:-"30"}
+LANDMINE_EXISTS=""
+LANDMINE_SQL=""
+if [ "${LANDMINE_DAYS}" -gt 0 ] && [ "$(psql -d "${DBNAME}" -q -t -A \
+	-c "SELECT to_regclass('stats.endpoint_reachability') IS NOT NULL;" 2>/dev/null)" = "t" ]; then
+	LANDMINE_EXISTS="EXISTS (SELECT 1 FROM stats.endpoint_reachability e WHERE e.endpoint_ipv4 = s.endpoint_ipv4 AND e.verdict = 'blocked_ru' AND e.observed_on > (now() AT TIME ZONE 'UTC')::date - ${LANDMINE_DAYS} AND NOT EXISTS (SELECT 1 FROM stats.endpoint_reachability e2 WHERE e2.endpoint_ipv4 = e.endpoint_ipv4 AND e2.verdict IN ('ok', 'partial') AND e2.observed_on > e.observed_on))"
+	LANDMINE_SQL="AND NOT ${LANDMINE_EXISTS}"
+fi
 
 # -except: control networks the operator has ruled out by hand. Separate from
 # BADNETS, which is derived from blocking data and applies to endpoint ranges.
@@ -373,6 +474,38 @@ if [ -n "${EXCEPT_NETS}" ]; then
 	IFS="${_saved_ifs}"
 
 	EXCEPT_SQL="AND NOT (${EXCEPT_SQL})"
+fi
+
+# -net: endpoint networks to land on when they have room. Ranked first in
+# pick_pair, ahead of the VIP rule -- naming a network is an explicit
+# instruction, so an operator who lists a VIP range means to use it.
+# Validated the same way as -except; the list itself is kept for
+# pick_target_net, which needs the operator's exact CIDR text.
+PREFER_SQL="false"
+if [ -n "${PREFER_NETS}" ]; then
+	_pref=""
+	_saved_ifs="${IFS}"
+	IFS=','
+	for _pn in ${PREFER_NETS}; do
+		IFS="${_saved_ifs}"
+		_pn="$(echo "${_pn}" | tr -d ' ')"
+		[ -n "${_pn}" ] || { IFS=','; continue; }
+
+		if ! psql -d "${DBNAME}" -q -t -A -v ON_ERROR_STOP=1 \
+			-c "SELECT '${_pn}'::inet;" >/dev/null 2>&1; then
+			die "-net: not a valid address or network: ${_pn}"
+		fi
+
+		if [ -n "${_pref}" ]; then
+			_pref="${_pref} OR "
+		fi
+		_pref="${_pref}s.endpoint_ipv4 <<= '${_pn}'::inet"
+		IFS=','
+	done
+	IFS="${_saved_ifs}"
+
+	[ -n "${_pref}" ] || die "-net: empty list"
+	PREFER_SQL="(${_pref})"
 fi
 
 # stats.endpoint_reachability is filled by reachability-ingest. If it is
@@ -579,19 +712,38 @@ if [ -n "${EXCEPT_NETS}" ]; then
 	info "excluding these control networks (-except):"
 	echo "${EXCEPT_NETS}" | tr ',' '\n' | tr -d ' ' | grep -v '^$' | sed 's/^/    /'
 fi
+
+if [ -n "${PREFER_NETS}" ]; then
+	info "preferring these endpoint networks when they have a free slot (-net):"
+	echo "${PREFER_NETS}" | tr ',' '\n' | tr -d ' ' | grep -v '^$' | sed 's/^/    /'
+fi
+
+if [ -n "${LANDMINE_EXISTS}" ]; then
+	_mines="$(psql_q "SELECT count(*) FROM brigades.slots s
+JOIN brigades.active_pairs p ON s.pair_id = p.pair_id
+WHERE s.domain_name IS NULL AND ${LANDMINE_EXISTS};" 2>/dev/null || echo "?")"
+	info "not using ${_mines} free address(es) the monitor saw blocked in the last ${LANDMINE_DAYS} days with nothing answering since"
+fi
 rule
 STATUS="unknown"
 FINAL_IP="${B_IP}"
 
+# The floor protects organic creation, so count what a newly created non-VIP
+# brigade can land on: free slots on ACTIVE pairs, outside the VIP control
+# networks. brigades.slots alone also counts closed ranges (23.230.52 with its
+# pairs inactive: 239 phantom slots) and VIP pairs non-VIP creation can't use.
+# migr-rotate.sh computes the same number; keep the two definitions identical.
 FREE_NOW="$(psql -d "${DBNAME}" -q -t -A -v ON_ERROR_STOP=1 \
-	-c "SELECT count(*) FROM brigades.slots;" 2>/dev/null || true)"
+	-c "SELECT count(*) FROM brigades.slots s
+	    JOIN brigades.active_pairs p ON s.pair_id = p.pair_id
+	    WHERE NOT ${VIP_EXPR};" 2>/dev/null || true)"
 
 case "${FREE_NOW}" in
 	''|*[!0-9]*) FREE_NOW="" ;;
 esac
 
 if [ -n "${FREE_NOW}" ]; then
-	info "free slots fleet-wide: ${FREE_NOW} (floor ${MIN_FREE_SLOTS})"
+	info "free non-VIP slots on active pairs: ${FREE_NOW} (floor ${MIN_FREE_SLOTS})"
 else
 	warn "could not read the free slot count; the -min-free floor is not enforced"
 fi
@@ -635,12 +787,28 @@ while [ "${ATTEMPT}" -lt "${ATTEMPTS}" ]; do
 		PAIR_BAD="$(echo  "${PICK}" | cut -d'|' -f4)"
 	fi
 
+	# -net: pin the reservation to the preferred range when the pair has a
+	# free slot in it, so the brigade lands there and not on whichever other
+	# address the pair happens to have free. Also applies to a -ctrl pair.
+	TARGET_NET="$(pick_target_net "${PAIR_IP}")"
+	PROP_TARGET=""
+	if [ -n "${TARGET_NET}" ]; then
+		PROP_TARGET="-target ${TARGET_NET}"
+	fi
+
 	info "attempt ${ATTEMPT}/${ATTEMPTS}"
 	info "    from      ${CUR_IP}"
 	if [ "${PAIR_BLK}" = "-1" ]; then
 		info "    to pair   ${PAIR_IP}  (free slots: ${PAIR_FREE}, range history: unknown)"
 	else
 		info "    to pair   ${PAIR_IP}  (free slots: ${PAIR_FREE}, blocked in its /24: ${PAIR_BLK}, unhealthy addresses on the pair: ${PAIR_BAD})"
+	fi
+	if [ -n "${PREFER_NETS}" ]; then
+		if [ -n "${TARGET_NET}" ]; then
+			info "    net       ${TARGET_NET}  (preferred by -net)"
+		else
+			info "    net       no free slot in any -net range on this pair; using the pair's own range"
+		fi
 	fi
 
 	# A tag of our own so the propagade script cannot pick up a snapshot or a
@@ -667,7 +835,7 @@ while [ "${ATTEMPT}" -lt "${ATTEMPTS}" ]; do
 		rule
 		info "dry run, would execute:"
 		echo "    BASENET=\"${RUN_TAG}\" MNT_TO=\"${MNT_TO}\" \\"
-		echo "        ${PROPAGADE} -ip ${CUR_IP} -ctrl ${PAIR_IP}/32"
+		echo "        ${PROPAGADE} -ip ${CUR_IP} -ctrl ${PAIR_IP}/32${PROP_TARGET:+ ${PROP_TARGET}}"
 		echo "    ${RESERVATION_TOOL} delete -f <reservation>"
 		rule
 		exit 0
@@ -686,7 +854,7 @@ while [ "${ATTEMPT}" -lt "${ATTEMPTS}" ]; do
 	RCFILE="$(mktemp)"
 	{
 		BASENET="${RUN_TAG}" MNT_TO="${MNT_TO}" \
-			"${PROPAGADE}" -ip "${CUR_IP}" -ctrl "${PAIR_IP}/32" 2>&1
+			"${PROPAGADE}" -ip "${CUR_IP}" -ctrl "${PAIR_IP}/32" ${PROP_TARGET} 2>&1
 		echo "$?" > "${RCFILE}"
 	} | tee -a "${LOG}"
 	RC="$(cat "${RCFILE}")"
@@ -795,6 +963,20 @@ WHERE brigade_id = '${BID}' AND NOT main AND endpoint_ipv4 = '${CUR_IP}'::inet;"
 
 	monitor_report "${POST}"
 	VERDICT="$(echo "${POST}" | jq -r '.verdict')"
+
+	if [ "${VERDICT}" = "blocked_ru" ] && [ "${POST_RECHECK_WAIT}" -gt 0 ]; then
+		info "blocked on the first check ($(echo "${POST}" | jq -r '(.reachable_from // 0)')/$(echo "${POST}" | jq -r '(.checked_from // 0)') answered) -- re-checking in ${POST_RECHECK_WAIT}s before deciding"
+		sleep "${POST_RECHECK_WAIT}"
+
+		if POST2="$(monitor_raw "${NEW_IP}")"; then
+			monitor_report "${POST2}"
+			POST="${POST2}"
+			VERDICT="$(echo "${POST}" | jq -r '.verdict')"
+		else
+			warn "monitor gave no answer on the re-check; keeping the first verdict"
+		fi
+	fi
+
 	journal "${BID}" "${B_DOM}" "${CUR_IP}" "${NEW_IP}" "${PAIR_IP}" "${RESV:--}" "${VERDICT}"
 
 	if [ "${VERDICT}" = "blocked_ru" ]; then
