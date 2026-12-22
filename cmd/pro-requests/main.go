@@ -254,11 +254,9 @@ func nodeCommand(ids []string) string {
 func collect(sshconf *ssh.ClientConfig, controlIP netip.Addr, ids []string) ([]nodeRequest, error) {
 	cmd := nodeCommand(ids)
 
-	fmt.Fprintf(os.Stderr, "%s: %s#%s:22 -> %s\n", LogTag, sshkeyRemoteUsername, controlIP, cmd)
-
 	client, err := ssh.Dial("tcp", fmt.Sprintf("%s:22", controlIP), sshconf)
 	if err != nil {
-		return nil, fmt.Errorf("ssh dial: %w", err)
+		return nil, fmt.Errorf("ssh dial %s#%s:22: %w", sshkeyRemoteUsername, controlIP, err)
 	}
 	defer client.Close()
 
@@ -270,8 +268,9 @@ func collect(sshconf *ssh.ClientConfig, controlIP netip.Addr, ids []string) ([]n
 
 	var b, e bytes.Buffer
 
-	session.Stdout = &b
-	session.Stderr = &e
+	// a node must not be able to balloon the realm's or the ministry's job
+	session.Stdout = &limitedWriter{w: &b, n: answerMax}
+	session.Stderr = &limitedWriter{w: &e, n: 64 * 1024}
 
 	defer func() {
 		if errstr := strings.TrimSpace(e.String()); errstr != "" {
@@ -286,6 +285,29 @@ func collect(sshconf *ssh.ClientConfig, controlIP netip.Addr, ids []string) ([]n
 	}
 
 	return parseNodeAnswer(b.Bytes(), controlIP.String())
+}
+
+// answerMax caps a node's answer; a legitimate one is a few hundred bytes.
+const answerMax = 1 << 20
+
+// limitedWriter keeps the first n bytes and swallows the rest.
+type limitedWriter struct {
+	w *bytes.Buffer
+	n int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.n > 0 {
+		keep := p
+		if len(keep) > l.n {
+			keep = keep[:l.n]
+		}
+
+		l.w.Write(keep)
+		l.n -= len(keep)
+	}
+
+	return len(p), nil
 }
 
 func parseNodeAnswer(out []byte, controlIP string) ([]nodeRequest, error) {
