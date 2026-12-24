@@ -22,6 +22,8 @@ func TestParseArgsAndNodeCommand(t *testing.T) {
 		{[]string{"-id", b32, "-state", "paid", "-until", "2027-01-31", "-on"}, "proon -id " + b32 + " -state paid -until 2027-01-31T00:00:00Z", nil},
 		{[]string{"-id", b32, "-state", "paid", "-until", "2027-01-31T10:00:00+03:00", "-on"}, "proon -id " + b32 + " -state paid -until 2027-01-31T07:00:00Z", nil},
 		{[]string{"-uuid", buuid, "-state", "expired", "-off"}, "prooff -id " + b32 + " -state expired", nil},
+		{[]string{"-id", b32, "-state", "paid", "-user", "994c1e8f-cce6-4a4d-b28c-57943b8822ec", "-on"}, "proon -id " + b32 + " -state paid -user 994c1e8f-cce6-4a4d-b28c-57943b8822ec", nil},
+		{[]string{"-id", b32, "-state", "paid", "-user", "not-a-uuid", "-on"}, "", errInvalidArgs},
 		{[]string{"-id", b32, "-off"}, "prooff -id " + b32, nil},
 		{[]string{"-id", b32, "-on"}, "proon -id " + b32, nil},
 		{[]string{"-id", b32, "-state", "expired", "-on"}, "", ErrBadState},

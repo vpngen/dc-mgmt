@@ -139,6 +139,11 @@ case "$action" in
     printf "\033[32m Post Install of an upgrade\033[0m\n"
     upgrade
     ;;
+  "abort-upgrade" | "abort-remove" | "abort-deconfigure")
+    # dpkg rolls a failed upgrade back by re-configuring the installed version:
+    # nothing to install, the files and the database are still there
+    printf "\033[32m Post Install: %s, nothing to do\033[0m\n" "$action"
+    ;;
   *)
     # $1 == version being installed
     printf "\033[32m Alpine\033[0m"

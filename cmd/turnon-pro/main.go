@@ -71,6 +71,7 @@ type request struct {
 	on        bool
 	state     string
 	until     string
+	user      string // billing user the brigade is bound to at the partner (ministry billinguser), "" = its own id
 }
 
 func main() {
@@ -219,6 +220,10 @@ func (r request) nodeCommand() string {
 		cmd += " -until " + r.until
 	}
 
+	if r.user != "" && r.on {
+		cmd += " -user " + r.user
+	}
+
 	return cmd
 }
 
@@ -283,6 +288,7 @@ func parseArgs(args []string) (request, error) {
 	actionOff := fs.Bool("off", false, "unset pro brigade (state expired, cancelled or none)")
 	state := fs.String("state", "", "PRO state decided by the ministry: trial | paid | expired | cancelled | none")
 	until := fs.String("until", "", "end of the trial or paid period, RFC 3339 or YYYY-MM-DD (UTC)")
+	user := fs.String("user", "", "billing user id the brigade is bound to at the partner (uuid); absent = the brigade's own id")
 
 	if err := fs.Parse(args); err != nil {
 		return request{}, err
@@ -329,6 +335,15 @@ func parseArgs(args []string) (request, error) {
 	req.until, err = checkUntil(req.on, *until)
 	if err != nil {
 		return request{}, err
+	}
+
+	if u := strings.TrimSpace(*user); u != "" {
+		id, err := uuid.Parse(u)
+		if err != nil {
+			return request{}, fmt.Errorf("user %q: %w", u, errInvalidArgs)
+		}
+
+		req.user = id.String()
 	}
 
 	return req, nil
