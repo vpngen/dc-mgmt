@@ -12,6 +12,8 @@
 #   sh pro-batch-move.sh -auto -n -max 5        dry run on that list: steps 1-3 with migr -n, nothing moves
 #   sh pro-batch-move.sh -auto -y -max 1        one brigade (what pro-rotate.timer runs every 10 min)
 #   sh pro-batch-move.sh -list FILE -y -max 1   the same from a hand-made list "<server> <address> <domain> [active]"
+#   sh pro-batch-move.sh -restore -auto -n      AS ROOT: PRO brigades whose control node is DEAD, restored from the
+#   sh pro-batch-move.sh -restore -auto -y -max 1   newest hourly snapshot onto a PRO pair (see RESTORE below)
 #
 # Per brigade:
 #   1. still the main on that address? otherwise SKIP (moved already);
@@ -27,9 +29,25 @@
 # Never run two movers at once (this, vip-batch-move.sh, vg-dc-migr-rotate: concurrent migrations double-book a slot).
 # A manual move meanwhile: touch the stop file, wait until pro-rotate.service is inactive, move, remove the file.
 #
+# A brigade whose control node does not answer ssh is SKIPPED by the mover (line "DEAD ..."), never a STOP: a live
+# migration needs a live source. Those brigades are the job of -restore.
+#
+# RESTORE (-restore, root only, by hand, mirrors restore-freeze-batch.sh): for every PRO brigade outside the PRO nets
+# whose control node is dead (or every brigade of -list with -force-restore), cut its snap out of the newest hourly
+# snapshot of its endpoint /24 (/vg-snapshots/periodic-hourly-<net>/, fallback: the newest file of every hourly dir)
+# into /home/vgmigr/tmp, take the old xray config from the newest daily backup of its server
+# (/home/vgadmin/backup-<srv>-<date>/, backup-server.sh) when there is one, then
+#   vgmigr: SNAPSHOT=<cut> migr-one-blocked.sh <domain> -force -ctrl <PRO pair>/32 -min-free 0 -attempts 1
+# and the same checks: seat-vless-fp old/new when the backup gave a config (users whose secret lived only in xray are
+# adopted back with proto0-adopt + seat-vless-restore-file.sh), DNS, certificate. Without a backup the restore goes
+# ahead on the snapshot alone (keydesk state is complete; VLESS secrets issued before the keydesk kept them may be
+# lost, the summary says "backup=none"). -pair <control ip> pins the target (tests; any pair, not only PRO).
+#
 # Runs as vgadmin (no root): its own ssh key, psql on vgrealm, seat-vless-fp; the one thing it may do as vgmigr is
 # /home/vgmigr/migr-one-blocked.sh through /etc/sudoers.d/vgadmin-vip-rotate (the VIP mover's rule):
 #   vgadmin ALL=(vgmigr) NOPASSWD: /home/vgmigr/migr-one-blocked.sh
+# -restore runs as root (reads /vg-snapshots, writes /home/vgmigr/tmp) and needs ~vgadmin/seat-vless-fp.sh,
+# seat-vless-restore-file.sh and proto0-adopt.bin (the restore-freeze-batch.sh kit).
 # Everything in /home/vgadmin/pro-batch/: moves.tsv (date net domain new_ip), summary.tsv (one line per brigade),
 # <UTC date>/<domain>.log, the lock. Stop file: /home/vgadmin/pro-batch.STOP (STOPF=<other> for a run by hand).
 # Env: PRO_INTERNAL_NETWORKS (same list as /etc/vg-dc-vpnapi/creation.env; default 10.30.8.0/24,10.30.9.0/24), CAP.
@@ -39,26 +57,43 @@ ADM=vgadmin; MIG=vgmigr; BK=/home/${ADM}; MIGR=/home/${MIG}/migr-one-blocked.sh;
 SSHO="-i ${BK}/.ssh/id_ecdsa.preprod -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new"
 STOPF=${STOPF:-${BK}/pro-batch.STOP}; STATE=${VB}/moves.tsv; CAP=${CAP:-30}
 PRONETS=${PRO_INTERNAL_NETWORKS:-"10.30.8.0/24,10.30.9.0/24"}
-LIST=""; MODE=""; MAX=0; AUTO=""
+SNAPS=${SNAPSHOTS_BASE_DIR:-/vg-snapshots}
+ADOPT=/opt/vgkeydesk/proto0-adopt
+LIST=""; MODE=""; MAX=0; AUTO=""; RESTORE=""; FORCE_RESTORE=""; PAIR_PIN=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		-list) LIST="$2"; shift 2 ;;
 		-max)  MAX="$2"; shift 2 ;;
 		-auto) AUTO=x; shift ;;
 		-scan) MODE=scan; shift ;;
+		-restore) RESTORE=x; shift ;;
+		-force-restore) RESTORE=x; FORCE_RESTORE=x; shift ;;
+		-pair) PAIR_PIN="$2"; shift 2 ;;
 		-n)    MODE=n; shift ;;
 		-y)    MODE=y; shift ;;
 		*)     echo "[-] unknown argument: $1" >&2; exit 1 ;;
 	esac
 done
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [ -n "${MODE}" ] || usage
 [ "${MODE}" = scan ] || [ -n "${AUTO}" ] || { [ -n "${LIST}" ] && [ -s "${LIST}" ]; } || usage
-[ "$(id -un)" = "${ADM}" ] || { echo "[-] run as ${ADM}" >&2; exit 1; }
-
-q()      { psql -d vgrealm -X -q -t -A -F' ' -c "$1"; }
-rsh()    { _rh=$1; shift; ssh ${SSHO} "ubuntu@${_rh}" "$@"; }
+if [ -n "${RESTORE}" ]; then
+	[ "$(id -u)" = 0 ] || { echo "[-] -restore runs as root" >&2; exit 1; }
+	[ "${MODE}" != scan ] || { echo "[-] -restore takes -n or -y" >&2; exit 1; }
+	for f in seat-vless-fp.sh seat-vless-restore-file.sh proto0-adopt.bin; do
+		[ -s "${BK}/${f}" ] || { echo "[-] missing ${BK}/${f} (the restore-freeze-batch.sh kit)" >&2; exit 1; }
+	done
+	q()   { sudo -u "${MIG}" psql -d vgrealm -X -q -t -A -F' ' -c "$1"; }
+	rsh() { _rh=$1; shift; sudo -u "${ADM}" -H ssh ${SSHO} "ubuntu@${_rh}" "$@"; }
+else
+	[ "$(id -un)" = "${ADM}" ] || { echo "[-] run as ${ADM} (or root with -restore)" >&2; exit 1; }
+	q()   { psql -d vgrealm -X -q -t -A -F' ' -c "$1"; }
+	rsh() { _rh=$1; shift; ssh ${SSHO} "ubuntu@${_rh}" "$@"; }
+fi
+# alive: the control node answers ssh (ConnectTimeout 8); a dead one is restore material
+alive()  { rsh "$1" true >/dev/null 2>&1; }
 nextip() { echo "$1" | awk -F. '{printf "%s.%s.%s.%d", $1, $2, $3, $4 + 1}'; }
+b32()    { python3 -I -c 'import base64, sys, uuid; print(base64.b32encode(uuid.UUID(sys.argv[1]).bytes).decode().rstrip("="))' "$1"; }
 slotof() { rsh "$1" "grep -lwF $2 /etc/wg-quick-ns.env.wg* | sed 's/.*\\.//'" 2>/dev/null | head -n 1; }
 fp()     { rsh "$1" "sudo sh -s $2=/opt/xray-$3/config.json" < "${BK}/seat-vless-fp.sh" 2>/dev/null; }
 stop()   { echo "$1 STOP $2" | tee -a "${SUM}"; touch "${STOPF}"; exit 1; }
@@ -119,13 +154,14 @@ if [ "${MODE}" = scan ]; then
 fi
 
 [ -s "${BK}/seat-vless-fp.sh" ] || { echo "[-] missing ${BK}/seat-vless-fp.sh" >&2; exit 1; }
-sudo -n -u "${MIG}" -l "${MIGR}" >/dev/null 2>&1 || { echo "[-] no sudo rule: ${ADM} -> ${MIG} ${MIGR}" >&2; exit 1; }
+[ -n "${RESTORE}" ] || sudo -n -u "${MIG}" -l "${MIGR}" >/dev/null 2>&1 || { echo "[-] no sudo rule: ${ADM} -> ${MIG} ${MIGR}" >&2; exit 1; }
 for u in vg-dc-migr-rotate.service vip-rotate.service; do
 	systemctl is-active --quiet "${u}" && { echo "[-] ${u} is running" >&2; exit 1; }
 done
 [ -e "${STOPF}" ] && { echo "stop file ${STOPF} present, nothing done"; exit 0; }
 LOGD=${VB}/$(date -u +%F); SUM=${VB}/summary.tsv
 mkdir -p "${LOGD}" "${BK}/tmp" && touch "${STATE}" "${SUM}" || { echo "[-] cannot write ${VB}" >&2; exit 1; }
+[ "$(id -u)" = 0 ] && chown -R "${ADM}:" "${VB}" "${BK}/tmp" 2>/dev/null
 exec 9> "${VB}/.lock"; flock -n 9 || { echo "another pro-batch-move is running"; exit 0; }
 today=$(date -u +%F)
 
@@ -138,12 +174,89 @@ fi
 # target pair for a brigade on control $1: the PRO /24 with the fewest arrivals today under CAP, in it the active
 # pair with the most free addresses, never the brigade's own pair; prints "pair net" or nothing
 pick_pair() {
+	if [ -n "${PAIR_PIN}" ]; then echo "${PAIR_PIN} pinned"; return; fi
 	for net in $(echo "${PRONETS}" | tr ',' ' '); do
 		c=$(awk -v d="${today}" -v n="${net}" '$1 == d && $2 == n' "${STATE}" | wc -l)
 		[ "${c}" -lt "${CAP}" ] || continue
 		p=$(q "SELECT host(p.control_ip) FROM pairs.pairs p WHERE p.is_active AND p.control_ip <<= '${net}'::inet AND p.control_ip <> '$1' ORDER BY (SELECT count(*) FROM pairs.pairs_endpoints_ipv4 e WHERE e.pair_id = p.pair_id) - (SELECT count(*) FROM brigades.brigades b WHERE b.pair_id = p.pair_id) DESC, p.control_ip LIMIT 1")
 		[ -n "${p}" ] && echo "${c} ${p} ${net}"
 	done | sort -n | head -n 1 | awk '{print $2, $3}'
+}
+
+# restore_one - the brigade of the current loop line (dom, ip, srv, act, octl, pair, net, L) from its newest hourly
+# snapshot onto ${pair}; mirrors restore-freeze-batch.sh steps 1-6. Uses stop() like the mover.
+restore_one() {
+	set -- $(q "SELECT b.brigade_id, host(network(set_masklen(b.endpoint_ipv4::inet, 24))) FROM brigades.brigades b WHERE b.domain_name = '${dom}' AND b.main")
+	bid=${1:-}; enet=${2:-}
+	[ -n "${bid}" ] || stop "${dom}" "no main row in vgrealm"
+	h=$(b32 "${bid}"); s=${bid%%-*}
+
+	# 1. the newest hourly snapshot that holds the brigade: its endpoint /24 first, then every hourly dir
+	SRC=$(find "${SNAPS}/periodic-hourly-${enet}" -name '*.json' -size +100k 2>/dev/null | sort | tail -n 1)
+	if [ -z "${SRC}" ] || [ "$(jq --arg id "${h}" '[.snaps[]? | select(.brigade_id == $id)] | length' "${SRC}" 2>/dev/null)" != 1 ]; then
+		SRC=""
+		for d in "${SNAPS}"/periodic-hourly-*; do
+			f=$(find "${d}" -name '*.json' -size +100k 2>/dev/null | sort | tail -n 1)
+			[ -n "${f}" ] && [ "$(jq --arg id "${h}" '[.snaps[]? | select(.brigade_id == $id)] | length' "${f}" 2>/dev/null)" = 1 ] && SRC=${f} && break
+		done
+	fi
+	[ -n "${SRC}" ] || stop "${dom}" "no hourly snapshot holds ${h} (looked in ${SNAPS}/periodic-hourly-*)"
+	mkdir -p "/home/${MIG}/tmp" && chown "${MIG}:" "/home/${MIG}/tmp"
+	OUT=/home/${MIG}/tmp/pro-restore-${s}-migr-$(basename "${SRC}" .json | grep -oE '[0-9]{8}-[0-9]{6}$').json
+	jq --arg id "${h}" '.snaps |= map(select(.brigade_id == $id)) | .total_count = (.snaps | length) | .errors_count = 0' \
+		"${SRC}" > "${OUT}" && chown "${MIG}:" "${OUT}" && chmod 600 "${OUT}" || stop "${dom}" "cannot write ${OUT}"
+	[ "$(jq '.total_count' "${OUT}")" = 1 ] || stop "${dom}" "not exactly one snap for ${h} in ${SRC}"
+
+	# 2. the newest daily backup of the old server, for the old xray config (optional)
+	BKD=${BKDIR:-$(ls -d "${BK}"/backup-"${srv}"-* 2>/dev/null | sort | tail -n 1)}
+	C=${BKD}/ctl-${octl}.tgz; E=${BKD}/ep-${oep}.tgz
+	OLDCFG=${BK}/tmp/${s}-old-config.json; FPO=${BK}/tmp/fp-${s}-old.txt; bk=none
+	if [ -n "${BKD}" ] && [ -s "${C}" ] && [ -s "${E}" ]; then
+		slot=$(for f in $(tar -tzf "${E}" | grep 'etc/wg-quick-ns.env.wg'); do tar -xzOf "${E}" "${f}" | grep -q "=${ip}\$" && echo "${f##*.}"; done | head -n 1)
+		if [ -n "${slot}" ] && tar -xzOf "${E}" "opt/xray-${slot}/config.json" > "${OLDCFG}" 2>/dev/null && [ -s "${OLDCFG}" ]; then
+			chown "${ADM}:" "${OLDCFG}"
+			sh "${BK}/seat-vless-fp.sh" "old=${OLDCFG}" > "${FPO}" 2>/dev/null && chown "${ADM}:" "${FPO}" && bk=$(sed -n 's/.* clients=\([0-9]*\).*/\1/p' "${FPO}")
+		fi
+	fi
+
+	# 3. the restore: migr-one-blocked with the cut snapshot instead of a fresh one from the dead node
+	flag=-n; [ "${MODE}" = y ] && flag=-y
+	sudo -u "${MIG}" -H sh -c "cd /home/${MIG} && SNAPSHOT='${OUT}' ./migr-one-blocked.sh '${dom}' -force -ctrl '${pair}/32' -min-free 0 -attempts 1 ${flag}" > "${L}" 2>&1
+	to=$(sed -n 's/.*to pair *\([0-9.]*\).*/\1/p' "${L}" | head -n 1)
+	[ "${to}" = "${pair}" ] || stop "${dom}" "dry run did not plan ${pair} (log ${L})"
+	if [ "${MODE}" != y ]; then echo "${dom} DRY restore ok ${ip} (${srv} dead, snap $(basename "${SRC}"), backup clients ${bk}) -> ${pair} ${net}"; return; fi
+	grep -q 'Success$' "${L}" || stop "${dom}" "restore did not report Success (log ${L})"
+	new=$(sed -n 's/^\[i\] now on *//p' "${L}" | tail -n 1); [ -n "${new}" ] || stop "${dom}" "no new address in ${L}"
+	echo "${today} ${net} ${dom} ${new}" >> "${STATE}"
+
+	# 4-5. clients on the new slot against the backup; secrets that lived only in xray come back from it
+	nep=$(nextip "${pair}"); S2=$(slotof "${nep}" "${new}"); cmp=-; rest=-
+	if [ "${bk}" != none ] && [ -n "${S2}" ]; then
+		FPN=${BK}/tmp/fp-${s}-new.txt
+		fp "${nep}" new "${S2}" > "${FPN}"
+		cat "${FPO}" "${FPN}" > "${BK}/tmp/fp-${s}-cmp.txt"
+		cmp=$(sh "${BK}/seat-vless-fp.sh" -cmp "${BK}/tmp/fp-${s}-cmp.txt" new old 2>/dev/null | grep -oE '(only_old|same)=[0-9]+' | tr '\n' ' ')
+		oo=$(echo "${cmp}" | sed -n 's/.*only_old=\([0-9]*\).*/\1/p')
+		if [ "${oo:-0}" -gt 0 ]; then
+			if ! rsh "${pair}" "test -x ${ADOPT}" 2>/dev/null; then
+				rsh "${pair}" 'cat > /tmp/proto0-adopt.new' < "${BK}/proto0-adopt.bin"
+				rsh "${pair}" "sudo install -d -m 0755 ${ADOPT%/*} && sudo install -m 0755 /tmp/proto0-adopt.new ${ADOPT} && rm -f /tmp/proto0-adopt.new"
+				[ "$(rsh "${pair}" "sha256sum ${ADOPT}" | cut -c1-64)" = "$(sha256sum "${BK}/proto0-adopt.bin" | cut -c1-64)" ] \
+					|| stop "${dom}" "proto0-adopt install on ${pair} failed (restore done, VLESS of ${oo} users NOT back)"
+			fi
+			rest=$(sudo -u "${ADM}" -H sh "${BK}/seat-vless-restore-file.sh" -domain "${dom}" -cfg "${OLDCFG}" 2>&1 | tee -a "${L}" | sed -n 's/^TOTAL //p')
+			fp "${nep}" new "${S2}" > "${FPN}"
+			cat "${FPO}" "${FPN}" > "${BK}/tmp/fp-${s}-cmp.txt"
+			cmp=$(sh "${BK}/seat-vless-fp.sh" -cmp "${BK}/tmp/fp-${s}-cmp.txt" new old 2>/dev/null | grep -oE '(only_old|same)=[0-9]+' | tr '\n' ' ')
+		fi
+	fi
+
+	# 6. DNS and certificate
+	NS=$(dig +short NS "${dom#*.}" @1.1.1.1 | head -n 1); A=""
+	for i in $(seq 12); do A=$(dig +short "${dom}" "@${NS}"); [ "${A}" = "${new}" ] && break; sleep 5; done
+	cert=none
+	[ -n "${S2}" ] && cert=$(rsh "${nep}" "sudo sh -c 'systemctl start dehydrated-ns@${S2}; for i in \$(seq 30); do openssl x509 -noout -ext subjectAltName -in /etc/dehydrated/certs/${S2}/fullchain.pem 2>/dev/null | grep -q ${dom} && { echo ok; exit 0; }; sleep 2; done; echo none'" 2>/dev/null)
+	echo "$(date -u +%FT%TZ) ${dom} ${ip} (${srv} dead, active ${act:-?}) RESTORED -> ${new} (${pair} ${S2:-?}) backup=${bk} ${cmp:-} restore=[${rest}] dns=$([ "${A}" = "${new}" ] && echo ok || echo "${A:-none}") cert=${cert}" | tee -a "${SUM}"
 }
 
 n=0
@@ -163,6 +276,13 @@ while read -r srv ip dom act <&3; do
 	set -- $(pick_pair "${octl}")
 	[ -n "${1:-}" ] || { echo "no PRO pair free under cap ${CAP}/day (or none active), nothing more today"; break; }
 	pair=$1; net=$2
+
+	# a dead source: the mover cannot migrate it, -restore can (and a live one is not restore material)
+	if [ -n "${RESTORE}" ]; then
+		if [ -z "${FORCE_RESTORE}" ] && alive "${octl}"; then echo "${dom} ALIVE on ${octl}: use the mover, not -restore"; continue; fi
+		restore_one; n=$((n + 1)); continue
+	fi
+	if ! alive "${octl}"; then echo "${dom} DEAD control ${octl}: run -restore as root" | tee -a "${SUM}"; continue; fi
 
 	# 2. old fingerprint
 	S=$(slotof "${oep}" "${ip}"); [ -n "${S}" ] || stop "${dom}" "no slot for ${ip} on ${oep}"

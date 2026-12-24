@@ -99,14 +99,17 @@ func main() {
 		log.Fatalf("%s: Can't check brigade: %s\n", LogTag, err)
 	}
 
-	if err := proize(sshconf, controlIP, req.nodeCommand()); err != nil {
-		log.Fatalf("%s: Can't switch PRO: %s\n", LogTag, err)
+	// The realm's mark first (2026-12-24): the mover reads brigades.pro_brigades
+	// to bring PRO brigades onto the PRO servers, and a brigade that took PRO on
+	// an ordinary node cannot be switched there (the plain keydesk has no proon),
+	// so the mark must not wait for the node. ckpro keeps relaying until the
+	// node answers; once the mover has moved the brigade, the next relay lands.
+	if err := recordPro(db, req); err != nil {
+		log.Fatalf("%s: Can't record the PRO mark in the realm database: %s\n", LogTag, err)
 	}
 
-	// The node is switched; a failure here is reported so that ckpro relays
-	// again (the node side is idempotent) instead of the mark staying stale.
-	if err := recordPro(db, req); err != nil {
-		log.Fatalf("%s: node switched, but can't record the PRO mark in the realm database: %s\n", LogTag, err)
+	if err := proize(sshconf, controlIP, req.nodeCommand()); err != nil {
+		log.Fatalf("%s: Can't switch PRO on the node (the realm mark is recorded, ckpro relays again): %s\n", LogTag, err)
 	}
 }
 
@@ -162,7 +165,9 @@ const sqlRecordPro = `
 // paid, default paid), off -> the state given (expired, cancelled or none,
 // default cancelled). The mover moves trial and paid brigades onto the PRO
 // servers; an ended brigade stays where it is (Yusup, 2026-12-22), the row
-// only tells the story. A repeated relay is harmless.
+// only tells the story. A repeated relay is harmless. Written before the node
+// is reached, so a brigade on a node without the PRO keydesk is still listed
+// for the mover.
 func recordPro(db *pgxpool.Pool, req request) error {
 	state := req.state
 
