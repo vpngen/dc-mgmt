@@ -375,6 +375,18 @@ contents:
     mode: 0644
     owner: root
     group: root
+- src: dc-mgmt/cmd/migracia/pro-restore.timer
+  dst: /etc/systemd/system/pro-restore.timer
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: dc-mgmt/cmd/migracia/pro-restore.service
+  dst: /etc/systemd/system/pro-restore.service
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
 - src: dc-mgmt/cmd/vpn-works-keydesks-sync.sh
   dst: /opt/vg-dc-vpnapi/vpn-works-keydesks-sync.sh
   file_info:

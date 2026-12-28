@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore ONE PRO brigade off a dead node onto the PRO servers (pro-batch-move.sh -restore -auto)
+After=network-online.target
+# A brigade whose control node is DEAD cannot be migrated live; this unit cuts it out of the newest hourly
+# snapshot (live dir or the freeze dir of its dead net) and restores it onto a PRO pair. Dead = the control /24 is
+# listed in /home/vgadmin/pro-dead-nets ("<control /24> [<freeze dir>]" per line, written by Yusup) AND the node
+# does not answer ssh; one failed ssh alone is not dead. Without the list file the unit does not start at all.
+# Root: reads /vg-snapshots, writes /home/vgmigr/tmp. Shares the lock and the stop file with pro-rotate.service:
+# stop both with: touch /home/vgadmin/pro-batch.STOP (the script also creates it on any error).
+ConditionPathExists=/home/vgadmin/pro-dead-nets
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/bin/sh /opt/vg-dc-admin/pro-batch-move.sh -restore -auto -y -max 1
+TimeoutStartSec=20min

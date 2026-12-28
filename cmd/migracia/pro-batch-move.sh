@@ -32,10 +32,17 @@
 # A brigade whose control node does not answer ssh is SKIPPED by the mover (line "DEAD ..."), never a STOP: a live
 # migration needs a live source. Those brigades are the job of -restore.
 #
-# RESTORE (-restore, root only, by hand, mirrors restore-freeze-batch.sh): for every PRO brigade outside the PRO nets
-# whose control node is dead (or every brigade of -list with -force-restore), cut its snap out of the newest hourly
-# snapshot of its endpoint /24 (/vg-snapshots/periodic-hourly-<net>/, fallback: the newest file of every hourly dir)
-# into /home/vgmigr/tmp, take the old xray config from the newest daily backup of its server
+# RESTORE (-restore, root, mirrors restore-freeze-batch.sh; pro-restore.timer runs it every 10 minutes with
+# -auto -y -max 1, so a brigade on a dead node that turns PRO on comes back by itself): for every PRO brigade outside
+# the PRO nets whose control node is DEAD, cut its snap out of the newest hourly snapshot of its endpoint /24 and
+# restore it onto a PRO pair. DEAD is not "one ssh failed" (Swify 24.12 and 10.30.66/70 out of memory looked exactly
+# like that and came back after a reboot): dead means the control /24 is listed in /home/vgadmin/pro-dead-nets
+# (DEADF=<other>), one line "<control /24> [<freeze dir>]", # comments, written by Yusup, AND the control does not
+# answer ssh. A listed net that answers is reported and skipped. Without the list -restore -auto restores nothing.
+# Snapshots: /vg-snapshots/periodic-hourly-<net>/ first, then the freeze dir of the brigade's dead net from the list
+# (Hostkey: /vg-snapshots/freeze-hostkey-20261123, periodic-hourly-<net>/ inside), then FREEZE_DIRS (space
+# separated); fallback: the newest file of every hourly dir in those places. -force-restore (-list, by hand) skips
+# the dead list and the ssh check. The cut goes into /home/vgmigr/tmp, take the old xray config from the newest daily backup of its server
 # (/home/vgadmin/backup-<srv>-<date>/, backup-server.sh) when there is one, then
 #   vgmigr: SNAPSHOT=<cut> migr-one-blocked.sh <domain> -force -ctrl <PRO pair>/32 -min-free 0 -attempts 1
 # and the same checks: seat-vless-fp old/new when the backup gave a config (users whose secret lived only in xray are
@@ -85,6 +92,18 @@ if [ -n "${RESTORE}" ]; then
 	done
 	q()   { sudo -u "${MIG}" psql -d vgrealm -X -q -t -A -F' ' -c "$1"; }
 	rsh() { _rh=$1; shift; sudo -u "${ADM}" -H ssh ${SSHO} "ubuntu@${_rh}" "$@"; }
+	# the dead list: "<control /24> [<freeze dir>]" per line; without it nothing is restore material
+	DEADF=${DEADF:-${BK}/pro-dead-nets}
+	DEAD_LIST=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "${DEADF}" 2>/dev/null)
+	for _n in $(echo "${DEAD_LIST}" | awk '{print $1}'); do
+		echo "${_n}" | grep -Eq '^[0-9]+(\.[0-9]+){3}/[0-9]+$' || { echo "[-] bad net in ${DEADF}: ${_n}" >&2; exit 1; }
+	done
+	for _d in $(echo "${DEAD_LIST}" | awk 'NF > 1 {print $2}'); do
+		[ -d "${_d}" ] || { echo "[-] freeze dir in ${DEADF} does not exist: ${_d}" >&2; exit 1; }
+	done
+	if [ -z "${DEAD_LIST}" ] && [ -z "${FORCE_RESTORE}" ]; then
+		echo "no dead nets listed in ${DEADF}: nothing is restore material (one failed ssh is not dead)"; exit 0
+	fi
 else
 	[ "$(id -un)" = "${ADM}" ] || { echo "[-] run as ${ADM} (or root with -restore)" >&2; exit 1; }
 	q()   { psql -d vgrealm -X -q -t -A -F' ' -c "$1"; }
@@ -92,6 +111,16 @@ else
 fi
 # alive: the control node answers ssh (ConnectTimeout 8); a dead one is restore material
 alive()  { rsh "$1" true >/dev/null 2>&1; }
+# dead_net <control ip>: 0 and the freeze dir ("none" without one) when the control sits in a listed dead /24
+dead_net() {
+	for _n in $(echo "${DEAD_LIST:-}" | awk '{print $1}'); do
+		if [ "$(q "SELECT '$1'::inet <<= '${_n}'::inet")" = t ]; then
+			echo "${DEAD_LIST}" | awk -v n="${_n}" '$1 == n {print ($2 == "" ? "none" : $2); exit}'
+			return 0
+		fi
+	done
+	return 1
+}
 nextip() { echo "$1" | awk -F. '{printf "%s.%s.%s.%d", $1, $2, $3, $4 + 1}'; }
 b32()    { python3 -I -c 'import base64, sys, uuid; print(base64.b32encode(uuid.UUID(sys.argv[1]).bytes).decode().rstrip("="))' "$1"; }
 slotof() { rsh "$1" "grep -lwF $2 /etc/wg-quick-ns.env.wg* | sed 's/.*\\.//'" 2>/dev/null | head -n 1; }
@@ -191,16 +220,25 @@ restore_one() {
 	[ -n "${bid}" ] || stop "${dom}" "no main row in vgrealm"
 	h=$(b32 "${bid}"); s=${bid%%-*}
 
-	# 1. the newest hourly snapshot that holds the brigade: its endpoint /24 first, then every hourly dir
-	SRC=$(find "${SNAPS}/periodic-hourly-${enet}" -name '*.json' -size +100k 2>/dev/null | sort | tail -n 1)
-	if [ -z "${SRC}" ] || [ "$(jq --arg id "${h}" '[.snaps[]? | select(.brigade_id == $id)] | length' "${SRC}" 2>/dev/null)" != 1 ]; then
-		SRC=""
-		for d in "${SNAPS}"/periodic-hourly-*; do
-			f=$(find "${d}" -name '*.json' -size +100k 2>/dev/null | sort | tail -n 1)
-			[ -n "${f}" ] && [ "$(jq --arg id "${h}" '[.snaps[]? | select(.brigade_id == $id)] | length' "${f}" 2>/dev/null)" = 1 ] && SRC=${f} && break
+	# 1. the newest hourly snapshot that holds the brigade: its endpoint /24 first, in the live hourly dir, then in
+	#    the freeze dir of its dead net (the list) and FREEZE_DIRS; fallback: every hourly dir of those places
+	newest() { find "$1" -name '*.json' -size +100k 2>/dev/null | sort | tail -n 1; }
+	holds()  { [ -n "$1" ] && [ "$(jq --arg id "${h}" '[.snaps[]? | select(.brigade_id == $id)] | length' "$1" 2>/dev/null)" = 1 ]; }
+	PLACES=${SNAPS}; [ "${FZD:-none}" != none ] && PLACES="${PLACES} ${FZD}"; PLACES="${PLACES} ${FREEZE_DIRS:-}"
+	SRC=""
+	for base in ${PLACES}; do
+		[ -d "${base}" ] || continue
+		f=$(newest "${base}/periodic-hourly-${enet}"); holds "${f}" && SRC=${f} && break
+	done
+	if [ -z "${SRC}" ]; then
+		for base in ${PLACES}; do
+			[ -d "${base}" ] || continue
+			for d in "${base}"/periodic-hourly-*; do
+				f=$(newest "${d}"); holds "${f}" && SRC=${f} && break 2
+			done
 		done
 	fi
-	[ -n "${SRC}" ] || stop "${dom}" "no hourly snapshot holds ${h} (looked in ${SNAPS}/periodic-hourly-*)"
+	[ -n "${SRC}" ] || stop "${dom}" "no hourly snapshot holds ${h} (looked in ${PLACES})"
 	mkdir -p "/home/${MIG}/tmp" && chown "${MIG}:" "/home/${MIG}/tmp"
 	OUT=/home/${MIG}/tmp/pro-restore-${s}-migr-$(basename "${SRC}" .json | grep -oE '[0-9]{8}-[0-9]{6}$').json
 	jq --arg id "${h}" '.snaps |= map(select(.brigade_id == $id)) | .total_count = (.snaps | length) | .errors_count = 0' \
@@ -279,7 +317,11 @@ while read -r srv ip dom act <&3; do
 
 	# a dead source: the mover cannot migrate it, -restore can (and a live one is not restore material)
 	if [ -n "${RESTORE}" ]; then
-		if [ -z "${FORCE_RESTORE}" ] && alive "${octl}"; then echo "${dom} ALIVE on ${octl}: use the mover, not -restore"; continue; fi
+		FZD=none
+		if [ -z "${FORCE_RESTORE}" ]; then
+			FZD=$(dead_net "${octl}") || { echo "${dom} on ${octl}: not in ${DEADF}, not restore material"; continue; }
+			alive "${octl}" && { echo "${dom} ALIVE on ${octl} although ${DEADF} lists it: fix the list" | tee -a "${SUM}"; continue; }
+		fi
 		restore_one; n=$((n + 1)); continue
 	fi
 	if ! alive "${octl}"; then echo "${dom} DEAD control ${octl}: run -restore as root" | tee -a "${SUM}"; continue; fi

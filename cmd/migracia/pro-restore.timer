@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 10 minutes, between the mover's runs: one PRO brigade off a dead node (pro-restore.service)
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
